@@ -64,7 +64,7 @@ module.exports = {
         ink: "#1E3A5F", // log-sheet "pen" blue for print fidelity
         gray: {
           DEFAULT: "#9CA3AF",
-          dim: "#6B7280",
+          dim: "#858C99", // 6:1 on black; the previous #6B7280 was 4.3:1, under AA
         },
         danger: "#EF4444",
         warn: "#F59E0B",

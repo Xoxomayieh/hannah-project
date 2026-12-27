@@ -1,6 +1,7 @@
 node_modules/
 .env
 .env.*
+!.env.example
 *.mp4
 *.mkv
 *.avi
@@ -12,3 +13,7 @@ __pycache__/
 .claude/
 .DS_Store
 
+db.sqlite3
+staticfiles/
+test-results/
+playwright-report/

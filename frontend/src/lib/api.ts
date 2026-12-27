@@ -1,20 +1,34 @@
-import type { TripInput } from "@/features/dispatch/TripForm";
+import { hoursBetween } from "./time";
 
-const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? "" : "http://127.0.0.1:8000");
+export const API_URL =
+  import.meta.env.VITE_API_URL || (import.meta.env.PROD ? "" : "http://127.0.0.1:8000");
 
 export type DutyStatus = "Off Duty" | "Sleeper Berth" | "Driving" | "On Duty";
 
+export type EventKind =
+  | "pretrip"
+  | "driving"
+  | "pickup"
+  | "dropoff"
+  | "fuel"
+  | "break"
+  | "rest"
+  | "restart"
+  | "off";
+
+/** Times are naive home-terminal wall-clock; see lib/time.ts. */
 export type DutyEvent = {
+  kind: EventKind;
   status: DutyStatus;
   start: string;
   end: string;
+  duration_hours: number;
   location: string;
   note: string;
   lat: number;
   lng: number;
-  duration_hours?: number;
-  miles_start?: number;
-  miles_end?: number;
+  miles_start: number;
+  miles_end: number;
 };
 
 export type GeoJsonLine = { type: "LineString"; coordinates: [number, number][] };
@@ -27,46 +41,83 @@ export type PerDay = {
   on_duty_hours: number;
   total_hours: number;
   total_miles: number;
+  /** Hours on the 70-hour clock at the end of the day. */
+  cycle_used_hours: number;
 };
 
 export type ComplianceCheck = {
   rule: string;
   cfr_section: string;
   limit_hours: number;
+  /** Highest value reached while driving, over the whole trip. */
   used_hours: number;
   remaining_hours: number;
   passed: boolean;
   note: string;
+  peak_at: string | null;
 };
 
-export type Compliance = {
-  all_passed: boolean;
-  has_34hr_restart: boolean;
-  checks: ComplianceCheck[];
-};
+export type Direction = { text: string; type: string; modifier: string; miles: number };
 
-export type Totals = {
-  driving_hours: number;
-  on_duty_hours: number;
+export type TripLeg = {
+  from: string;
+  to: string;
   distance_miles: number;
-  days: number;
+  duration_hours: number;
+  directions: Direction[];
 };
 
 export type TripPlan = {
-  trip_id?: number | null;
+  trip_id: string | null;
+  timezone: string;
+  inputs: {
+    current_location: string;
+    pickup_location: string;
+    dropoff_location: string;
+    cycle_used_hrs: number;
+  };
   route_geometry: GeoJsonLine[];
+  legs: TripLeg[];
+  /** Split at midnight and padded to whole days, for the log sheets. */
   events: DutyEvent[];
-  per_day?: PerDay[];
-  compliance?: Compliance | null;
-  totals?: Totals;
-  /** Echoed trip inputs (added client-side for log-sheet header). */
-  meta?: {
-    current?: string;
-    pickup?: string;
-    dropoff?: string;
-    cycle_used_hrs?: number;
+  /** Every non-driving event, unsplit. */
+  stops: DutyEvent[];
+  per_day: PerDay[];
+  compliance: { all_passed: boolean; has_34hr_restart: boolean; clocks_go_back?: boolean; checks: ComplianceCheck[] };
+  totals: {
+    driving_hours: number;
+    on_duty_hours: number;
+    distance_miles: number;
+    days: number;
+    departure: string;
+    arrival: string;
+    finish: string;
   };
 };
+
+export type Coords = { lat: number; lng: number };
+
+export type TripInput = {
+  current_location: string;
+  pickup_location: string;
+  dropoff_location: string;
+  /** Set when the user picked a suggestion, so the server doesn't re-guess. */
+  current_coords?: Coords;
+  pickup_coords?: Coords;
+  dropoff_coords?: Coords;
+  cycle_used_hrs: number;
+  /** Local departure, "YYYY-MM-DDTHH:MM". Omitted means now. */
+  start_time?: string;
+};
+
+/** An error the server tied to one form field. */
+export class PlanError extends Error {
+  field: string | null;
+  constructor(message: string, field: string | null = null) {
+    super(message);
+    this.field = field;
+  }
+}
 
 export type LocationSuggestion = {
   label: string;
@@ -203,78 +254,60 @@ export async function suggestLocations(
   }
 }
 
-export async function planTrip(input: TripInput): Promise<TripPlan> {
-  const res = await fetch(`${API_URL}/api/trips/plan/`, {
+/** Turn a GPS fix into a labelled place. */
+export async function locationAt({ lat, lng }: Coords): Promise<LocationSuggestion> {
+  const res = await fetch(`https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}&lang=en`);
+  if (!res.ok) throw new Error(`photon ${res.status}`);
+  const props = (await res.json()).features?.[0]?.properties;
+  return { label: (props && photonLabel(props)) || `${lat.toFixed(4)}, ${lng.toFixed(4)}`, lat, lng };
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, init);
+  } catch {
+    throw new PlanError("Can't reach the HAULR server. Check your connection and try again.");
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok || body === null) {
+    throw new PlanError(
+      body?.error ?? `The server had a problem (${res.status}). Try again in a moment.`,
+      body?.field ?? null
+    );
+  }
+  return body as T;
+}
+
+export function planTrip(input: TripInput): Promise<TripPlan> {
+  return request("/api/trips/plan/", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
-  if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
-    try {
-      const j = await res.json();
-      if (j?.error) msg = j.error;
-    } catch {
-      /* keep default */
-    }
-    throw new Error(msg);
-  }
-  const plan: TripPlan = await res.json();
-  plan.meta = {
-    current: input.current_location,
-    pickup: input.pickup_location,
-    dropoff: input.dropoff_location,
-    cycle_used_hrs: input.cycle_used_hrs,
-  };
-  return plan;
 }
 
-const HOURS = (a: string, b: string) =>
-  (new Date(b).getTime() - new Date(a).getTime()) / 3_600_000;
-
-export type TripSummary = {
-  drivingHrs: number;
-  onDutyHrs: number;
-  offHrs: number;
-  days: number;
-  fuelStops: number;
-  breaks: number;
-  rests: number;
-  restarts: number;
-};
-
-export function summarize(events: DutyEvent[]): TripSummary {
-  let drivingHrs = 0;
-  let onDutyHrs = 0;
-  let offHrs = 0;
-  const days = new Set<string>();
-  let fuelStops = 0,
-    breaks = 0,
-    rests = 0,
-    restarts = 0;
-
-  for (const e of events) {
-    const dur = HOURS(e.start, e.end);
-    days.add(e.start.slice(0, 10));
-    if (e.status === "Driving") drivingHrs += dur;
-    else if (e.status === "On Duty") onDutyHrs += dur;
-    else offHrs += dur;
-
-    const n = e.note.toLowerCase();
-    if (n.includes("fuel")) fuelStops++;
-    else if (n.includes("30-minute") || n.includes("break")) breaks++;
-    else if (n.includes("34-hour") || n.includes("restart")) restarts++;
-    else if (n.includes("rest")) rests++;
+export async function fetchTrip(id: string): Promise<TripPlan> {
+  try {
+    return await request(`/api/trips/${encodeURIComponent(id)}/`);
+  } catch {
+    throw new PlanError("That shared trip couldn't be opened. Plan a new one below.");
   }
+}
 
-  return {
-    drivingHrs,
-    onDutyHrs: onDutyHrs + drivingHrs,
-    offHrs,
-    days: days.size,
-    fuelStops,
-    breaks,
-    rests,
-    restarts,
-  };
+/** The trip as a driver experiences it: no filler, and nothing cut at midnight. */
+export function tripSegments(plan: TripPlan): DutyEvent[] {
+  const segments: DutyEvent[] = [];
+  for (const ev of plan.events) {
+    if (ev.kind === "off") continue;
+    const last = segments[segments.length - 1];
+    if (last && last.kind === ev.kind && last.end === ev.start && ev.start.slice(11, 16) === "00:00") {
+      last.end = ev.end;
+      last.miles_end = ev.miles_end;
+      last.duration_hours = hoursBetween(last.start, last.end);
+    } else {
+      segments.push({ ...ev });
+    }
+  }
+  return segments;
 }

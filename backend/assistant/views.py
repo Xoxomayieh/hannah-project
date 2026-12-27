@@ -1,211 +1,212 @@
 """
-Rig AI copilot — plain Django JSON endpoint (no SSE/streaming).
+Rig AI copilot: a plain JSON endpoint.
 
-Simplified per the project scope: the chat runs the LangGraph agent to
-completion and returns ONE JSON payload. We keep the Supabase-Postgres
-LangGraph checkpointer + the human-in-the-loop trip confirmation, but drop the
-serverless/SSE machinery, Cloudflare Turnstile, and the daily token budget.
-
-The only abuse guard is a simple per-visitor daily message cap, because the
-Gemini key is paid.
+Runs the LangGraph agent to completion and returns one payload. Threads live in
+a Postgres checkpointer, so a trip confirmation survives a cold start. The only
+abuse guard is a per-visitor daily message cap, because the Gemini key is paid.
 """
 
-import os
 import json
+import logging
+import os
 from datetime import date
 
+from django.core.cache import cache
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.core.cache import cache
-from langchain_core.messages import HumanMessage, ToolMessage, AIMessage
-from langgraph.errors import GraphInterrupt
-from langgraph.checkpoint.postgres import PostgresSaver
-import psycopg
 
-from .graph import workflow
+logger = logging.getLogger(__name__)
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
-
-# Simple abuse guard: N chat messages per visitor per day (paid Gemini key).
 DAILY_CHAT_LIMIT = int(os.environ.get("RIG_DAILY_CHAT_LIMIT", "10"))
+MAX_MESSAGE_CHARS = 2000
+# Each tool round is two graph steps, so this allows about seven tool rounds.
+MAX_GRAPH_STEPS = 15
+
+_checkpoint_tables_ready = False
+
+
+class RigOffline(Exception):
+    pass
 
 
 def get_client_ip(request):
     xff = request.META.get("HTTP_X_FORWARDED_FOR")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.META.get("REMOTE_ADDR", "anon")
+    return xff.split(",")[0].strip() if xff else request.META.get("REMOTE_ADDR", "anon")
 
 
-def check_daily_limit(ip: str) -> tuple[bool, int]:
-    """Allow up to DAILY_CHAT_LIMIT messages per visitor per calendar day."""
+def _over_daily_limit(ip: str) -> bool:
     key = f"rig:day:{ip}:{date.today().isoformat()}"
-    count = cache.get(key, 0)
-    if count >= DAILY_CHAT_LIMIT:
-        return False, count
-    cache.set(key, count + 1, 86400)
-    return True, count + 1
+    cache.add(key, 0, 86400)
+    return cache.incr(key) > DAILY_CHAT_LIMIT
 
 
-def _tool_ui_action(msg: ToolMessage):
-    """Map a successful tool result to a UI action for the frontend, or None."""
+def _open_graph():
+    """
+    Returns (graph, close). Imports here because langchain and langgraph take
+    seconds to load, and trip planning runs in the same process without them.
+    """
+    global _checkpoint_tables_ready
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RigOffline("Rig is offline: no database is configured.")
+
+    import psycopg
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    from .graph import workflow
+
     try:
-        data = json.loads(msg.content)
+        conn = psycopg.connect(database_url, prepare_threshold=None, autocommit=True)
+    except psycopg.Error as e:
+        raise RigOffline("Rig can't reach its memory right now. Try again in a minute.") from e
+    try:
+        saver = PostgresSaver(conn)
+        if not _checkpoint_tables_ready:
+            saver.setup()
+            _checkpoint_tables_ready = True
+        return workflow.compile(checkpointer=saver), conn.close
     except Exception:
-        return None
-    if data.get("status") != "success":
-        return None
-    if msg.name == "plan_trip":
-        return {"type": "RENDER_TRIP", "payload": data.get("raw_plan")}
-    if msg.name == "get_trip_logs":
-        return {"type": "SHOW_LOG_SHEET", "payload": data}
-    if msg.name == "export_logs_pdf":
-        return {"type": "OFFER_DOWNLOAD", "payload": data}
-    return None
+        conn.close()
+        raise
 
 
 @csrf_exempt
 def chat_view(request):
-    """Plain JSON chat endpoint. POST {message, thread_id, confirm} -> JSON."""
+    """POST {message, thread_id, confirm, trip_id} -> {reply, citations, ui_actions, needs_confirmation}."""
     if request.method != "POST":
         return JsonResponse({"error": "Method not allowed"}, status=405)
-
     try:
         body = json.loads(request.body)
-    except Exception:
+        message = str(body.get("message") or "").strip()
+        thread_id = str(body.get("thread_id") or "").strip()
+        trip_id = str(body.get("trip_id") or "").strip()
+        confirm = body.get("confirm") is True
+    except (ValueError, AttributeError):
         return JsonResponse({"error": "Invalid JSON body"}, status=400)
-
-    message = (body.get("message") or "").strip()
-    thread_id = (body.get("thread_id") or "default_thread").strip()
-    confirm = bool(body.get("confirm", False))
 
     if not message and not confirm:
         return JsonResponse({"error": "Message content cannot be empty."}, status=400)
+    if len(message) > MAX_MESSAGE_CHARS:
+        return JsonResponse({"error": "That message is too long, driver. Keep it under 2,000 characters."}, status=400)
+    if not 8 <= len(thread_id) <= 100:
+        return JsonResponse({"error": "A thread_id is required."}, status=400)
 
-    # Simple daily rate limit (paid key protection).
-    ip = get_client_ip(request)
-    allowed, _ = check_daily_limit(ip)
-    if not allowed:
-        return JsonResponse(
-            {"error": f"That's a wrap for today, driver — Rig takes {DAILY_CHAT_LIMIT} "
-                      f"messages per day. Back on the air tomorrow. 10-4."},
-            status=429,
-        )
-
-    if not DATABASE_URL:
-        return JsonResponse(
-            {"error": "Rig is offline: no database configured (set DATABASE_URL to Supabase Postgres)."},
-            status=503,
-        )
-
-    # Open a Postgres connection for the LangGraph checkpointer (thread memory).
     try:
-        conn = psycopg.connect(DATABASE_URL, prepare_threshold=None, autocommit=True)
-        saver = PostgresSaver(conn)
-        saver.setup()
-        graph = workflow.compile(checkpointer=saver)
-    except Exception as e:
-        return JsonResponse({"error": f"Rig couldn't reach its memory store: {e}"}, status=503)
+        graph, close = _open_graph()
+    except RigOffline as e:
+        return JsonResponse({"error": str(e)}, status=503)
+    except Exception:
+        logger.exception("Rig failed to start")
+        return JsonResponse({"error": "Rig is offline right now. Try again in a minute."}, status=503)
 
-    config = {"configurable": {"thread_id": thread_id}}
+    try:
+        # Confirming finishes a message that was already counted.
+        if not confirm and _over_daily_limit(get_client_ip(request)):
+            return JsonResponse(
+                {"error": f"That's a wrap for today, driver. Rig takes {DAILY_CHAT_LIMIT} "
+                          f"messages per day. Back on the air tomorrow. 10-4."},
+                status=429,
+            )
+        return JsonResponse(run_turn(graph, thread_id, message, confirm, trip_id))
+    except NothingToConfirm:
+        return JsonResponse({"error": "There's no trip waiting for approval. Ask me to plan it again."}, status=409)
+    except Exception:
+        logger.exception("Rig turn failed")
+        return JsonResponse({"error": "Rig hit a snag. Try that again."}, status=500)
+    finally:
+        close()
 
-    # Resume after a trip confirmation, or start a fresh turn.
+
+class NothingToConfirm(Exception):
+    pass
+
+
+def run_turn(graph, thread_id: str, message: str, confirm: bool, trip_id: str = "") -> dict:
+    """Advance one conversation by one user action and collect what the UI needs."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langgraph.types import Command
+
+    from .graph import tool_error
+
+    config = {
+        "configurable": {"thread_id": thread_id, "on_screen_trip": _describe_trip(trip_id)},
+        "recursion_limit": MAX_GRAPH_STEPS,
+    }
+    state = graph.get_state(config)
+    awaiting_approval = any(task.interrupts for task in state.tasks)
+
     if confirm:
-        try:
-            graph.update_state(config, {"confirmed_trip": True})
-            inputs = None
-        except Exception as e:
-            conn.close()
-            return JsonResponse({"error": f"Failed to resume the trip: {e}"}, status=400)
+        if not awaiting_approval:
+            raise NothingToConfirm()
+        inputs = Command(resume=True)
     else:
+        history = state.values.get("messages", [])
+        unanswered = getattr(history[-1], "tool_calls", None) if history else None
+        if unanswered:
+            # The driver moved on without approving. Gemini rejects a history
+            # with unanswered tool calls, so close them out first.
+            graph.update_state(config, {"messages": [
+                tool_error(call, "The driver did not approve this.") for call in unanswered
+            ]}, as_node="execute_tools")
         inputs = {"messages": [HumanMessage(content=message)]}
 
-    reply_text = ""
-    citations = []
-    ui_actions = []
-    needs_confirmation = None
-    _seen_citations = set()
-
-    def _add_citations(items):
-        for c in items or []:
-            key = (c.get("source"), c.get("page_range"), c.get("title"))
-            if key in _seen_citations:
+    reply, citations, ui_actions, needs_confirmation = "", {}, [], None
+    for chunk in graph.stream(inputs, config, stream_mode="updates"):
+        for node, update in chunk.items():
+            if node == "__interrupt__":
+                needs_confirmation = update[0].value
                 continue
-            _seen_citations.add(key)
-            citations.append(c)
+            for msg in (update or {}).get("messages", []):
+                if isinstance(msg, ToolMessage):
+                    if action := _ui_action(msg):
+                        ui_actions.append(action)
+                    for c in _citations(msg):
+                        citations.setdefault((c.get("source"), c.get("page_range"), c.get("title")), c)
+                elif isinstance(msg, AIMessage) and _text(msg):
+                    reply = _text(msg)
 
-    try:
-        # Run the graph to completion, aggregating node updates into one response.
-        for chunk in graph.stream(inputs, config, stream_mode="updates"):
-            for node_name, updates in chunk.items():
-                # Human-in-the-loop: langgraph emits the trip-confirm interrupt as a
-                # special "__interrupt__" update (a tuple of Interrupt objects), not a
-                # raised exception. Capture it so the UI can show the confirm card.
-                if node_name == "__interrupt__":
-                    for it in updates:
-                        try:
-                            payload = json.loads(it.value)
-                        except Exception:
-                            continue
-                        if payload.get("type") == "TRIP_CONFIRMATION_REQUIRED":
-                            needs_confirmation = payload.get("payload")
-                    continue
-                if not isinstance(updates, dict):
-                    continue
-                for msg in updates.get("messages", []):
-                    if isinstance(msg, ToolMessage):
-                        action = _tool_ui_action(msg)
-                        if action:
-                            ui_actions.append(action)
-                        # Citations now ride on the search tool results.
-                        if msg.name in ("search_hos_docs", "web_search"):
-                            try:
-                                tdata = json.loads(msg.content)
-                                _add_citations(tdata.get("citations"))
-                            except Exception:
-                                pass
-                    elif isinstance(msg, AIMessage):
-                        if msg.content:
-                            if isinstance(msg.content, list):
-                                text_parts = []
-                                for block in msg.content:
-                                    if isinstance(block, dict) and "text" in block:
-                                        text_parts.append(block["text"])
-                                    elif isinstance(block, str):
-                                        text_parts.append(block)
-                                reply_text = "".join(text_parts)
-                            else:
-                                reply_text = str(msg.content)
-
-    except GraphInterrupt:
-        # Human-in-the-loop: the agent wants the user to confirm a trip plan.
-        try:
-            state = graph.get_state(config)
-            for task in state.tasks:
-                for interrupt in task.interrupts:
-                    try:
-                        payload = json.loads(interrupt.value)
-                    except Exception:
-                        continue
-                    if payload.get("type") == "TRIP_CONFIRMATION_REQUIRED":
-                        needs_confirmation = payload.get("payload")
-        except Exception as e:
-            conn.close()
-            return JsonResponse({"error": f"Interrupt parsing failed: {e}"}, status=500)
-
-    except Exception as e:
-        conn.close()
-        return JsonResponse({"error": f"Rig hit a snag: {e}"}, status=500)
-
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-    return JsonResponse({
-        "reply": reply_text,
-        "citations": citations,
+    return {
+        "reply": reply,
+        "citations": list(citations.values()),
         "ui_actions": ui_actions,
         "needs_confirmation": needs_confirmation,
-    })
+    }
+
+
+_ACTIONS = {
+    "plan_trip": "RENDER_TRIP",
+    "get_trip_logs": "SHOW_LOG_SHEET",
+    "export_logs_pdf": "DOWNLOAD_LOGS",
+}
+
+
+def _ui_action(msg):
+    if msg.name in _ACTIONS and msg.artifact:
+        return {"type": _ACTIONS[msg.name], "payload": msg.artifact}
+    return None
+
+
+def _citations(msg) -> list:
+    if msg.name not in ("search_hos_docs", "web_search"):
+        return []
+    try:
+        return json.loads(msg.content).get("citations") or []
+    except (TypeError, ValueError):
+        return []
+
+
+def _text(msg) -> str:
+    """Gemini returns either a string or a list of content blocks."""
+    if isinstance(msg.content, str):
+        return msg.content
+    return "".join(
+        block if isinstance(block, str) else block.get("text", "") for block in msg.content
+    )
+
+
+def _describe_trip(trip_id: str) -> str:
+    if not trip_id:
+        return ""
+    from .tools import _saved_plan, summarize_plan
+    plan = _saved_plan(trip_id)
+    return json.dumps(summarize_plan(plan)) if plan else ""
