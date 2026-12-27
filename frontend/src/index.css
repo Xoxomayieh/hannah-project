@@ -75,6 +75,11 @@
     box-shadow: 0 0 0 2px #000, 0 0 0 4px #22c55e;
     border-radius: 4px;
   }
+
+  /* Headings focused by script, for screen readers, aren't controls. */
+  [tabindex="-1"]:is(h1, h2):focus-visible {
+    box-shadow: none;
+  }
 }
 
 @layer components {
@@ -88,6 +93,16 @@
   .panel-glow:hover {
     border-color: rgba(34, 197, 94, 0.4);
     box-shadow: 0 0 40px -18px rgba(34, 197, 94, 0.5);
+  }
+
+  .btn-quiet {
+    @apply inline-flex min-h-10 items-center gap-2 rounded-lg border border-hairline bg-panel px-3.5 py-2 text-sm font-medium text-gray transition-colors duration-300 ease-haul hover:text-white;
+  }
+  .btn-quiet:hover {
+    border-color: rgba(34, 197, 94, 0.5);
+  }
+  .btn-primary {
+    @apply inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-green px-4 py-2 text-sm font-bold text-black transition-shadow duration-300 ease-haul hover:shadow-glow-lg disabled:cursor-not-allowed disabled:opacity-70;
   }
 
   /* Eyebrow / telemetry label */
@@ -208,7 +223,13 @@
 /* ------------------------------------------------------------------ */
 
 .haulr-map {
-  background: #05070a;
+  background: #0b0d10;
+}
+
+/* Night version of the standard OpenStreetMap tiles. Applied to the tile pane
+   only, so the route and pins keep their real colors. */
+.haulr-map .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) saturate(0.35) brightness(0.85) contrast(0.95);
 }
 
 /* Route line: neon glow (drop-shadow works on the rendered SVG path) */
@@ -349,6 +370,11 @@
 .haulr-map-btn svg {
   width: 15px;
   height: 15px;
+}
+
+/* Keep the required attribution clear of the floating Rig button. */
+.haulr-map .leaflet-bottom.leaflet-right {
+  right: 64px;
 }
 
 /* Scale + attribution */

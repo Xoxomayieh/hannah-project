@@ -4,73 +4,62 @@ import { MapContainer, TileLayer, Polyline, Marker, Popup, useMap } from "react-
 import "leaflet/dist/leaflet.css";
 import L from "leaflet";
 import { Maximize2, ListFilter } from "lucide-react";
-import type { DutyEvent, GeoJsonLine } from "@/lib/api";
-import {
-  EventIconCmp,
-  EVENT_KIND_LABEL,
-  STATUS_COLOR,
-  formatClock,
-  formatDuration,
-  getEventKind,
-  isMapPinKind,
-  type EventKind,
-} from "@/lib/eventVisuals";
+import type { GeoJsonLine, TripPlan } from "@/lib/api";
+import { EventIcon, KIND_LABEL, STATUS_COLOR, type PinKind } from "@/lib/eventVisuals";
+import { formatDateTime, formatDuration } from "@/lib/time";
 
 type Pin = {
   key: string;
-  kind: EventKind;
+  kind: PinKind;
   lat: number;
   lng: number;
   location: string;
-  note: string;
   start: string;
-  end: string;
+  hours: number | null;
   color: string;
   seq: number | null;
 };
 
+// Standard OpenStreetMap tiles need no key; index.css darkens them. Point this
+// at a commercial provider for heavy traffic (OSM's servers are donated).
+const TILE_URL = import.meta.env.VITE_MAP_TILE_URL || "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+const TILE_ATTRIBUTION =
+  import.meta.env.VITE_MAP_ATTRIBUTION ||
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+
 const CURRENT_COLOR = "#22C55E";
 
-function buildPins(events: DutyEvent[], routeGeometry: GeoJsonLine[], currentLabel?: string): Pin[] {
-  const pins: Pin[] = [];
+/** Stops worth a pin. Pre-trips happen where the truck is already parked. */
+export function pinnedStops(plan: TripPlan) {
+  return plan.stops.filter((s) => s.kind !== "pretrip");
+}
 
-  const origin = routeGeometry.find((l) => l.coordinates.length > 0)?.coordinates[0];
-  if (origin) {
-    pins.push({
-      key: "trip-start",
+function buildPins(plan: TripPlan): Pin[] {
+  const [lng, lat] = plan.route_geometry[0].coordinates[0];
+  return [
+    {
+      key: "start",
       kind: "current",
-      lat: origin[1],
-      lng: origin[0],
-      location: currentLabel || events[0]?.location || "Trip start",
-      note: "Trip start",
-      start: events[0]?.start ?? "",
-      end: events[0]?.start ?? "",
+      lat,
+      lng,
+      location: plan.inputs.current_location,
+      start: plan.totals.departure,
+      hours: null,
       color: CURRENT_COLOR,
       seq: null,
-    });
-  }
-
-  let seq = 0;
-  events.forEach((e, i) => {
-    if (!e.lat || !e.lng) return;
-    const kind = getEventKind(e.note);
-    if (!isMapPinKind(kind)) return;
-    seq += 1;
-    pins.push({
-      key: `${i}-${kind}`,
-      kind,
-      lat: e.lat,
-      lng: e.lng,
-      location: e.location,
-      note: e.note,
-      start: e.start,
-      end: e.end,
-      color: STATUS_COLOR[e.status],
-      seq,
-    });
-  });
-
-  return pins;
+    },
+    ...pinnedStops(plan).map((s, i): Pin => ({
+      key: s.start,
+      kind: s.kind,
+      lat: s.lat,
+      lng: s.lng,
+      location: s.location,
+      start: s.start,
+      hours: s.duration_hours,
+      color: STATUS_COLOR[s.status],
+      seq: i + 1,
+    })),
+  ];
 }
 
 /** Builds a themed Leaflet divIcon once per (kind, color, seq) combo. */
@@ -83,7 +72,7 @@ function useMarkerIcons(pins: Pin[]) {
       const cacheKey = `${pin.kind}-${pin.color}-${pin.seq ?? "x"}`;
       let icon = cache.current.get(cacheKey);
       if (!icon) {
-        const svg = renderToStaticMarkup(<EventIconCmp kind={pin.kind} />);
+        const svg = renderToStaticMarkup(<EventIcon kind={pin.kind} />);
         const seqBadge =
           pin.seq != null ? `<span class="haulr-pin__seq">${pin.seq}</span>` : "";
         const ring = pin.kind === "current" ? `<span class="haulr-pin__ring"></span>` : "";
@@ -102,12 +91,18 @@ function useMarkerIcons(pins: Pin[]) {
   }, [pins]);
 }
 
+/** Fit with room for the pins, but not so much that a short map zooms way out. */
+function fitTo(map: L.Map, bounds: L.LatLngBounds) {
+  const pad = Math.min(44, map.getSize().y * 0.1);
+  map.fitBounds(bounds, { padding: [44, pad] });
+}
+
 function MapBounds({ routeGeometry, pins }: { routeGeometry: GeoJsonLine[]; pins: Pin[] }) {
   const map = useMap();
 
   useEffect(() => {
     const bounds = computeBounds(routeGeometry, pins);
-    if (bounds) map.fitBounds(bounds, { padding: [44, 44] });
+    if (bounds) fitTo(map, bounds);
   }, [map, routeGeometry, pins]);
 
   return null;
@@ -126,7 +121,7 @@ function FitRouteControl({ routeGeometry, pins }: { routeGeometry: GeoJsonLine[]
   const map = useMap();
   const onClick = useCallback(() => {
     const bounds = computeBounds(routeGeometry, pins);
-    if (bounds) map.fitBounds(bounds, { padding: [44, 44] });
+    if (bounds) fitTo(map, bounds);
   }, [map, routeGeometry, pins]);
 
   useEffect(() => {
@@ -162,51 +157,30 @@ function ScaleControl() {
   return null;
 }
 
-const LEGEND_ORDER: EventKind[] = [
-  "current",
-  "pickup",
-  "dropoff",
-  "fuel",
-  "break",
-  "rest",
-  "restart",
-];
-
-function MapLegend({ kinds }: { kinds: Set<EventKind> }) {
+function MapLegend({ pins }: { pins: Pin[] }) {
   const [open, setOpen] = useState(false);
-  const present = LEGEND_ORDER.filter((k) => kinds.has(k));
-  if (present.length === 0) return null;
+  const present = [...new Map(pins.map((p) => [p.kind, p])).values()];
 
   return (
     <div className="pointer-events-auto absolute bottom-3 left-3 z-[1000]">
       {open && (
-        <div className="mb-2 min-w-[168px] rounded-lg border border-hairline bg-panel/95 p-2.5 shadow-panel backdrop-blur">
-          <div className="mb-1.5 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-gray-dim">
-            Legend
-          </div>
-          <ul className="space-y-1.5">
-            {present.map((kind) => (
-              <li key={kind} className="flex items-center gap-2 text-[0.7rem] text-gray">
-                <span
-                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border"
-                  style={{
-                    borderColor: kind === "current" ? CURRENT_COLOR : STATUS_COLOR[statusForKind(kind)],
-                    color: kind === "current" ? CURRENT_COLOR : STATUS_COLOR[statusForKind(kind)],
-                  }}
-                >
-                  <EventIconCmp kind={kind} />
-                </span>
-                {EVENT_KIND_LABEL[kind]}
-              </li>
-            ))}
-          </ul>
-        </div>
+        <ul id="map-legend" className="mb-2 min-w-[168px] space-y-1.5 rounded-lg border border-hairline bg-panel/95 p-2.5 shadow-panel backdrop-blur">
+          {present.map(({ kind, color }) => (
+            <li key={kind} className="flex items-center gap-2 text-xs text-gray">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border" style={{ borderColor: color, color }}>
+                <EventIcon kind={kind} size={13} />
+              </span>
+              {KIND_LABEL[kind]}
+            </li>
+          ))}
+        </ul>
       )}
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="flex h-9 items-center gap-1.5 rounded-full border border-hairline bg-panel/95 px-3 font-mono text-[0.65rem] uppercase tracking-[0.15em] text-gray shadow-panel backdrop-blur transition-colors duration-300 ease-haul hover:border-green/50 hover:text-white"
+        aria-controls="map-legend"
+        className="flex h-9 items-center gap-1.5 rounded-full border border-hairline bg-panel/95 px-3 text-xs font-medium text-gray shadow-panel backdrop-blur transition-colors duration-300 ease-haul hover:border-green/50 hover:text-white"
       >
         <ListFilter size={13} />
         Legend
@@ -215,94 +189,91 @@ function MapLegend({ kinds }: { kinds: Set<EventKind> }) {
   );
 }
 
-// On-duty (pickup/dropoff/fuel) share amber; off-duty (break/restart) share
-// gray; rest is sleeper-berth blue — mirrors the timeline's status coloring.
-function statusForKind(kind: EventKind): DutyEvent["status"] {
-  if (kind === "rest") return "Sleeper Berth";
-  if (kind === "break" || kind === "restart") return "Off Duty";
-  return "On Duty";
+/** Moves to a stop picked in the timeline and opens its popup. */
+function FocusPin({ focus, markers }: { focus: MapFocus; markers: React.RefObject<Map<string, L.Marker>> }) {
+  const map = useMap();
+  useEffect(() => {
+    const marker = focus && markers.current.get(focus.key);
+    if (!marker) return;
+    const zoom = Math.max(map.getZoom(), 8);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) map.setView(marker.getLatLng(), zoom);
+    else map.flyTo(marker.getLatLng(), zoom, { duration: 0.9 });
+    marker.openPopup();
+  }, [focus, map, markers]);
+  return null;
 }
 
-export function RouteMap({
-  events,
-  routeGeometry,
-  currentLocation,
-}: {
-  events: DutyEvent[];
-  routeGeometry: GeoJsonLine[];
-  currentLocation?: string;
-}) {
-  const polylines = routeGeometry.map((line) =>
-    line.coordinates.map((c) => [c[1], c[0]] as [number, number])
-  );
+/** A new object each time, so picking the same stop twice refocuses it. */
+export type MapFocus = { key: string } | null;
 
-  const pins = useMemo(
-    () => buildPins(events, routeGeometry, currentLocation),
-    [events, routeGeometry, currentLocation]
+export function RouteMap({ plan, focus }: { plan: TripPlan; focus: MapFocus }) {
+  const routeGeometry = plan.route_geometry;
+  const polylines = useMemo(
+    () => routeGeometry.map((line) => line.coordinates.map(([lng, lat]) => [lat, lng] as [number, number])),
+    [routeGeometry]
   );
+  const pins = useMemo(() => buildPins(plan), [plan]);
   const icons = useMarkerIcons(pins);
-  const kinds = useMemo(() => new Set(pins.map((p) => p.kind)), [pins]);
-  const stopCount = pins.filter((p) => p.seq != null).length;
+  const markers = useRef(new Map<string, L.Marker>());
 
   return (
     <div className="relative h-full w-full overflow-hidden rounded-md">
       <MapContainer
         center={[39.8283, -98.5795]}
         zoom={4}
+        zoomSnap={0.5}
         style={{ height: "100%", width: "100%" }}
         className="haulr-map"
       >
-        <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
-          url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        />
+        <TileLayer attribution={TILE_ATTRIBUTION} url={TILE_URL} maxZoom={19} />
 
         {polylines.map((positions, i) => (
           <Polyline
             key={`glow-${i}`}
             positions={positions}
-            pathOptions={{ color: "#22C55E", weight: 5, opacity: 0.85, className: "route-glow-path" }}
+            className="route-glow-path"
+            pathOptions={{ color: "#22C55E", weight: 5, opacity: 0.85 }}
           />
         ))}
         {polylines.map((positions, i) => (
           <Polyline
             key={`flow-${i}`}
             positions={positions}
+            className="route-flow-path"
             pathOptions={{
               color: "#EAFFF0",
               weight: 2,
               opacity: 0.9,
               dashArray: "1 14",
               lineCap: "round",
-              className: "route-flow-path",
             }}
           />
         ))}
 
         {pins.map((pin) => (
-          <Marker key={pin.key} position={[pin.lat, pin.lng]} icon={icons.get(pin.key)}>
+          <Marker
+            key={pin.key}
+            position={[pin.lat, pin.lng]}
+            icon={icons.get(pin.key)}
+            alt={`${KIND_LABEL[pin.kind]}, ${pin.location}`}
+            ref={(marker) => {
+              if (marker) markers.current.set(pin.key, marker);
+              else markers.current.delete(pin.key);
+            }}
+          >
             <Popup className="haulr-popup">
               <div className="min-w-[180px]">
                 <div className="mb-1 flex items-center gap-2">
                   <span style={{ color: pin.color }}>
-                    <EventIconCmp kind={pin.kind} />
+                    <EventIcon kind={pin.kind} />
                   </span>
-                  <span className="text-sm font-semibold text-white">
-                    {EVENT_KIND_LABEL[pin.kind]}
-                  </span>
+                  <span className="text-sm font-semibold text-white">{KIND_LABEL[pin.kind]}</span>
                 </div>
-                <div className="text-xs leading-snug text-gray-300">{pin.location}</div>
-                <div className="mt-2 flex items-center justify-between gap-3 font-mono text-[0.68rem] text-gray-dim">
-                  <span>{pin.start ? formatClock(pin.start) : "—"}</span>
-                  {pin.kind !== "current" && (
-                    <span>{formatDuration((new Date(pin.end).getTime() - new Date(pin.start).getTime()) / 3_600_000)}</span>
-                  )}
+                <div className="text-sm leading-snug text-gray-300">{pin.location}</div>
+                <div className="mt-2 font-mono text-xs text-gray">
+                  {formatDateTime(pin.start)}
+                  {pin.hours != null && ` for ${formatDuration(pin.hours)}`}
                 </div>
-                {pin.seq != null && (
-                  <div className="mt-2 border-t border-white/10 pt-1.5 font-mono text-[0.6rem] uppercase tracking-[0.15em] text-gray-dim">
-                    Stop {pin.seq} of {stopCount}
-                  </div>
-                )}
               </div>
             </Popup>
           </Marker>
@@ -311,9 +282,10 @@ export function RouteMap({
         <MapBounds routeGeometry={routeGeometry} pins={pins} />
         <FitRouteControl routeGeometry={routeGeometry} pins={pins} />
         <ScaleControl />
+        <FocusPin focus={focus} markers={markers} />
       </MapContainer>
 
-      <MapLegend kinds={kinds} />
+      <MapLegend pins={pins} />
     </div>
   );
 }

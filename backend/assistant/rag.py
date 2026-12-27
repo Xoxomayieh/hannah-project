@@ -1,11 +1,11 @@
-import os
 import json
+import logging
+import os
 from django.db import connection
 from langchain_core.documents import Document
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from dotenv import load_dotenv
 
-load_dotenv()
+logger = logging.getLogger(__name__)
 
 # Global embeddings model
 gemini_key = os.environ.get("GEMINI_API_KEY")
@@ -44,9 +44,8 @@ def search_documents(query: str) -> list[Document]:
                 LIMIT 8;
             """, [vector_str, vector_str])
             vector_results = cur.fetchall()
-    except Exception as e:
-        # Graceful fallback: log and proceed
-        print(f"RAG: Vector similarity search failed: {e}")
+    except Exception:
+        logger.exception("Vector search failed; continuing with full-text only")
 
     # 2. Postgres Full Text Search
     try:
@@ -59,9 +58,8 @@ def search_documents(query: str) -> list[Document]:
                 LIMIT 8;
             """, [query])
             fts_results = cur.fetchall()
-    except Exception as e:
-        # Graceful fallback: log and proceed
-        print(f"RAG: Full text search failed: {e}")
+    except Exception:
+        logger.exception("Full-text search failed; continuing with vector only")
 
     # 3. Reciprocal Rank Fusion (RRF)
     scores = {}

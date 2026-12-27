@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown } from "lucide-react";
 import { gsap, prefersReducedMotion } from "@/lib/scroll";
 import { HERO_FRAME_COUNT, preloadHeroFrames } from "@/lib/frames";
-import { TripForm, type TripInput } from "@/features/dispatch/TripForm";
-import { ResultsStage } from "@/features/results/ResultsStage";
-import { LogSheets } from "@/features/logs/LogSheets";
-import { planTrip, summarize, type TripPlan } from "@/lib/api";
-import { useUIActionBus } from "@/lib/uiActionBus";
+import { TripForm } from "@/features/dispatch/TripForm";
+import { fetchTrip, planTrip, PlanError, type TripInput } from "@/lib/api";
+import { useAppStore } from "@/lib/store";
 import { ScrambleText } from "@/components/ui/ScrambleText";
+
+// The map is heavy and nobody needs it before a plan exists.
+const loadResults = () => import("@/features/results/ResultsStage");
+const ResultsStage = lazy(loadResults);
 
 // Frame anchors for each state. Scrolling doesn't scrub the video — a gesture
 // triggers a self-playing animation from the current anchor to the next.
@@ -33,6 +35,9 @@ function drawCover(
   ctx.drawImage(img, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
 }
 
+// Areas with scrolling or dragging of their own.
+const IGNORE_GESTURES = ".chat-dock-panel, [role=listbox], [role=dialog], input[type=range]";
+
 type Phase = "hero" | "plan" | "results";
 
 export function ViewportStage({
@@ -55,16 +60,13 @@ export function ViewportStage({
   const busyRef = useRef(false); // a transition (or load) is in progress
   const phaseRef = useRef<Phase>("hero");
 
-  const [plan, setPlan] = useState<TripPlan | null>(null);
   const [phase, setPhase] = useState<Phase>("hero");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlanError | null>(null);
   const [ready, setReady] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [showLogSheetsModal, setShowLogSheetsModal] = useState(false);
 
-  const currentPlan = useUIActionBus((s) => s.currentPlan);
-  const setCurrentPlan = useUIActionBus((s) => s.setCurrentPlan);
+  const { plan, showPlan } = useAppStore();
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -87,14 +89,19 @@ export function ViewportStage({
     const f1 = Math.min(max, f0 + 1);
     const frac = v - f0;
     const imgs = imagesRef.current;
+    // Still loading? Hold the closest earlier frame rather than flash black.
+    const loadedAt = (i: number) => {
+      while (i > 0 && !(imgs[i]?.complete && imgs[i].naturalWidth)) i--;
+      return imgs[i];
+    };
 
     ctx.globalAlpha = 1;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, cw, ch);
-    drawCover(ctx, imgs[f0], cw, ch);
+    drawCover(ctx, loadedAt(f0), cw, ch);
     if (frac > 0.001 && f1 !== f0) {
       ctx.globalAlpha = frac; // crossfade toward the next frame
-      drawCover(ctx, imgs[f1], cw, ch);
+      drawCover(ctx, loadedAt(f1), cw, ch);
       ctx.globalAlpha = 1;
     }
   }, []);
@@ -159,24 +166,33 @@ export function ViewportStage({
 
   const goToResults = useCallback(() => {
     if (reduced) {
-      setPhase("results");
-      requestAnimationFrame(() =>
-        scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" })
-      );
+      setPhase("results"); // ResultsStage scrolls itself into view once mounted
+      return;
+    }
+    // Rig can replace a trip that is already on screen.
+    if (phaseRef.current === "results") {
+      scrollAreaRef.current?.scrollTo({ top: 0 });
       return;
     }
     playTransition({
       to: LAST_FRAME,
-      out: planRef.current,
+      // Rig and shared links can jump here straight from the hero.
+      out: phaseRef.current === "hero" ? heroRef.current : planRef.current,
       show: resultsRef.current,
       duration: PLAN_RESULTS_DUR,
-      onDone: () => setPhase("results"),
+      onDone: () => {
+        setPhase("results");
+        // The focused form is gone; don't leave keyboard users nowhere.
+        if (!useAppStore.getState().rigOpen)
+          resultsRef.current?.querySelector("h2")?.focus({ preventScroll: true });
+      },
     });
   }, [playTransition, reduced]);
 
   const goResultsToPlan = useCallback(() => {
     if (reduced) {
       setPhase("plan");
+      document.getElementById("plan-form")?.scrollIntoView();
       return;
     }
     playTransition({
@@ -316,7 +332,7 @@ export function ViewportStage({
   // ---- One gesture = one transition to the adjacent state ------------------
   const handleGesture = useCallback(
     (dir: 1 | -1) => {
-      if (reduced || busyRef.current || loading) return;
+      if (reduced || busyRef.current || loading || useAppStore.getState().logsOpen) return;
       const p = phaseRef.current;
       if (p === "hero" && dir > 0) goHeroToPlan();
       else if (p === "plan" && dir < 0) goPlanToHero();
@@ -329,34 +345,46 @@ export function ViewportStage({
   useEffect(() => {
     if (reduced) return;
 
+    // On short screens the form scrolls. Only a gesture that *starts* at the
+    // top leaves it, so scrolling back up doesn't throw the driver out.
+    const atTop = () => (planRef.current?.scrollTop ?? 0) <= 0;
+    let startedAtTop = true;
+    let lastWheel = 0;
+
     const onWheel = (e: WheelEvent) => {
+      if (e.timeStamp - lastWheel > 250) startedAtTop = atTop();
+      lastWheel = e.timeStamp;
       const el = e.target as HTMLElement | null;
-      if (el?.closest(".chat-dock-panel, [data-lenis-prevent]")) return;
+      if (el?.closest(IGNORE_GESTURES)) return;
       if (Math.abs(e.deltaY) < 4) return;
-      handleGesture(e.deltaY > 0 ? 1 : -1);
+      if (e.deltaY > 0) handleGesture(1);
+      else if (startedAtTop) handleGesture(-1);
     };
 
     let startY = 0;
     const onTouchStart = (e: TouchEvent) => {
       const el = e.target as HTMLElement | null;
-      if (el?.closest(".chat-dock-panel, [data-lenis-prevent]")) return;
+      if (el?.closest(IGNORE_GESTURES)) return;
       startY = e.touches[0]?.clientY ?? 0;
+      startedAtTop = atTop();
     };
     const onTouchEnd = (e: TouchEvent) => {
       const el = e.target as HTMLElement | null;
-      if (el?.closest(".chat-dock-panel, [data-lenis-prevent]")) return;
+      if (el?.closest(IGNORE_GESTURES)) return;
       const endY = e.changedTouches[0]?.clientY ?? startY;
       const dy = startY - endY; // swipe up = advance
       if (Math.abs(dy) < 40) return;
-      handleGesture(dy > 0 ? 1 : -1);
+      if (dy > 0) handleGesture(1);
+      else if (startedAtTop) handleGesture(-1);
     };
 
     const onKey = (e: KeyboardEvent) => {
       const el = document.activeElement;
       const tag = el?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return; // don't hijack typing
+      if (e.key === " " && (tag === "BUTTON" || tag === "A")) return; // that's a click
       if (["ArrowDown", "PageDown", " ", "Spacebar"].includes(e.key)) handleGesture(1);
-      else if (["ArrowUp", "PageUp"].includes(e.key)) handleGesture(-1);
+      else if (["ArrowUp", "PageUp"].includes(e.key) && atTop()) handleGesture(-1);
     };
 
     window.addEventListener("wheel", onWheel, { passive: true });
@@ -377,27 +405,55 @@ export function ViewportStage({
       setLoading(true);
       setError(null);
       try {
-        const result = await planTrip(input);
-        setCurrentPlan(result); // fulfilled by the effect below (also Rig's path)
+        const [result] = await Promise.all([planTrip(input), loadResults()]);
+        showPlan(result); // the effect below plays the reveal, as it does for Rig
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Something went wrong planning the haul.");
+        setError(e instanceof PlanError ? e : new PlanError("Something went wrong. Try again."));
+      } finally {
         setLoading(false);
       }
     },
-    [setCurrentPlan]
+    [showPlan]
   );
 
-  // A finished plan (from the form or from Rig) plays the video into results.
+  // A new plan, whoever made it, plays the video into the results.
   useEffect(() => {
-    if (!currentPlan) return;
-    setPlan(currentPlan);
-    setLoading(false);
-    const id = requestAnimationFrame(() =>
-      requestAnimationFrame(() => goToResults())
+    if (!plan) return;
+    const url = new URL(window.location.href);
+    if (plan.trip_id) url.searchParams.set("trip", plan.trip_id);
+    else url.searchParams.delete("trip");
+    window.history.replaceState(null, "", url);
+
+    let cancelled = false;
+    loadResults().then(() =>
+      requestAnimationFrame(() => requestAnimationFrame(() => !cancelled && goToResults()))
     );
-    return () => cancelAnimationFrame(id);
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPlan]);
+  }, [plan]);
+
+  // Open a shared trip (/?trip=...) once the intro has finished.
+  const openedLink = useRef(false);
+  useEffect(() => {
+    if (!booted || openedLink.current) return;
+    openedLink.current = true;
+    const id = new URLSearchParams(window.location.search).get("trip");
+    if (!id) return;
+    fetchTrip(id).then(showPlan, (e) => {
+      setError(e);
+      window.history.replaceState(null, "", window.location.pathname);
+      if (!reduced) goHeroToPlan();
+    });
+  }, [booted, reduced, showPlan, goHeroToPlan]);
+
+  const form = (
+    <>
+      {error && !error.field?.endsWith("_location") && <FormError message={error.message} />}
+      <TripForm onSubmit={handlePlan} loading={loading} error={error} plan={plan} />
+    </>
+  );
 
   // -------------------------------------------------------------------------
   // Reduced-motion: accessible stacked flow over a static poster frame.
@@ -418,37 +474,15 @@ export function ViewportStage({
             <span className="text-green text-glow">planned to the minute.</span>
           </h1>
           <p className="mx-auto mt-6 max-w-md text-lg leading-relaxed text-gray">
-            Four inputs. A fully compliant route, every stop placed, and each
-            log sheet drawn — instantly.
+            Tell us where you&apos;re headed. Get a route with every break, fuel stop
+            and reset placed, and every log sheet already drawn.
           </p>
         </section>
-        <section className="mx-auto w-full max-w-md px-6 pb-24">
-          <TripForm onSubmit={handlePlan} loading={loading} />
-          {error && <FormError message={error} />}
-        </section>
-        {plan && plan.events.length > 0 && (
-          <>
-            <ResultsStage 
-              plan={plan} 
-              summary={summarize(plan.events)} 
-              onViewLogSheets={() => setShowLogSheetsModal(true)} 
-            />
-            {showLogSheetsModal && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm px-4">
-                <div className="relative w-full max-w-6xl max-h-[90vh] overflow-y-auto bg-void border border-hairline rounded-xl shadow-2xl">
-                  <button 
-                    onClick={() => setShowLogSheetsModal(false)}
-                    className="sticky top-4 left-[calc(100%-2.5rem)] z-10 flex h-8 w-8 items-center justify-center rounded-full bg-panel text-white hover:bg-white/10"
-                  >
-                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-                  </button>
-                  <div className="px-6 pb-12 pt-6">
-                    <LogSheets plan={plan} />
-                  </div>
-                </div>
-              </div>
-            )}
-          </>
+        <section id="plan-form" className="mx-auto w-full max-w-xl scroll-mt-6 px-6 pb-24">{form}</section>
+        {plan && (
+          <Suspense>
+            <ResultsStage plan={plan} onEdit={goResultsToPlan} />
+          </Suspense>
         )}
       </main>
     );
@@ -479,7 +513,8 @@ export function ViewportStage({
 
         {/* Hero copy */}
         <div ref={heroRef} className="absolute inset-0 z-[4] flex items-center justify-center px-6">
-          <div className="max-w-2xl text-center">
+          <div className="absolute inset-0 bg-[radial-gradient(60%_55%_at_50%_50%,rgba(0,0,0,0.72),transparent)]" />
+          <div className="relative max-w-4xl text-center">
             <div className="eyebrow min-h-[1.5em] block">
               <ScrambleText text="Night Haul · HOS Planner" start={booted} delay={200} duration={800} />
             </div>
@@ -488,70 +523,43 @@ export function ViewportStage({
               <br />
               <span className="text-green text-glow inline-block">planned to the minute.</span>
             </h1>
-            <p className="mx-auto mt-6 max-w-md text-lg leading-relaxed text-gray">
-              Four inputs. A fully compliant route, every break, fuel stop and
-              reset placed, and every log sheet already drawn.
+            <p className="mx-auto mt-6 max-w-md text-lg leading-relaxed text-gray-200">
+              Tell us where you&apos;re headed. Get a route with every break, fuel stop
+              and reset placed, and every log sheet already drawn.
             </p>
-            <div 
-              className="scroll-indicator mt-12 flex flex-col items-center gap-2 text-gray-dim cursor-pointer hover:text-white transition-colors"
-              onClick={goHeroToPlan}
+            <button
+              type="button"
+              className="scroll-indicator mx-auto mt-10 flex flex-col items-center gap-2 rounded-lg px-6 py-3 text-gray transition-colors hover:text-white"
+              onClick={() => handleGesture(1)}
             >
               <span className="font-mono text-[0.65rem] uppercase tracking-[0.3em]">
                 <ScrambleText text="Scroll to plan" start={booted} delay={1200} duration={600} />
               </span>
               <ChevronDown size={18} className="animate-bounce text-green" />
-            </div>
+            </button>
           </div>
         </div>
 
         {/* Plan form (centered) */}
         <div
           ref={planRef}
-          className="absolute inset-0 z-[4] flex items-center justify-center px-6"
+          className="absolute inset-0 z-[4] overflow-y-auto overscroll-contain"
           style={{ opacity: 0, visibility: "hidden" }}
         >
-          <div className="w-full max-w-md">
-            <TripForm onSubmit={handlePlan} loading={loading} />
-            {error && <FormError message={error} />}
+          <div className="mx-auto flex min-h-full max-w-xl flex-col justify-center px-4 pb-24 pt-20 sm:px-6 sm:pb-10">
+            {form}
           </div>
         </div>
 
         {/* Results (mounted once a plan exists; played in over the video) */}
-        {plan && plan.events.length > 0 && (
-          <div ref={resultsRef} className="absolute inset-0 z-[5]" style={{ opacity: 0 }}>
-            <div className="absolute inset-0 bg-gradient-to-b from-void/80 via-void/90 to-void backdrop-blur-[2px]" />
-            {/* data-lenis-prevent: let native wheel/touch scroll this panel. */}
-            <div
-              ref={scrollAreaRef}
-              data-lenis-prevent
-              className="relative h-full overflow-y-auto overflow-x-hidden"
-            >
-              <ResultsStage 
-                plan={plan} 
-                summary={summarize(plan.events)} 
-                onEdit={goResultsToPlan} 
-                onViewLogSheets={() => setShowLogSheetsModal(true)}
-                fit 
-              />
-              {/* <LogSheets plan={plan} /> removed from scroll view */}
+        {plan && (
+          <div ref={resultsRef} className="absolute inset-0 z-[5]" style={{ opacity: 0, visibility: "hidden" }}>
+            <div className="absolute inset-0 bg-gradient-to-b from-void/80 via-void/90 to-void" />
+            <div ref={scrollAreaRef} className="relative h-full overflow-y-auto overflow-x-hidden">
+              <Suspense>
+                <ResultsStage plan={plan} onEdit={goResultsToPlan} fit />
+              </Suspense>
             </div>
-
-            {/* Modal for LogSheets */}
-            {showLogSheetsModal && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm px-4">
-                <div className="relative w-full max-w-6xl max-h-[90vh] overflow-y-auto bg-void border border-hairline rounded-xl shadow-2xl">
-                  <button 
-                    onClick={() => setShowLogSheetsModal(false)}
-                    className="sticky top-4 left-[calc(100%-2.5rem)] z-10 flex h-8 w-8 items-center justify-center rounded-full bg-panel text-white hover:bg-white/10"
-                  >
-                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
-                  </button>
-                  <div className="px-6 pb-12 pt-6">
-                    <LogSheets plan={plan} />
-                  </div>
-                </div>
-              </div>
-            )}
           </div>
         )}
       </div>
@@ -568,7 +576,7 @@ function FormError({ message }: { message: string }) {
   return (
     <div
       role="alert"
-      className="mt-4 flex items-start gap-2.5 rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger"
+      className="mb-3 flex items-start gap-2.5 rounded-lg border border-danger/50 bg-[#1a0a0a] px-4 py-3 text-sm text-red-300"
     >
       <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
       <span>{message}</span>

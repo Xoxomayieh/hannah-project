@@ -1,14 +1,15 @@
-import { useRef, useState } from "react";
-import { MapPin, Package, Warehouse, Loader2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Loader2, LocateFixed, MapPin, Package, Warehouse, X } from "lucide-react";
 import { CycleDial } from "./CycleDial";
-import { suggestLocations, type LocationSuggestion } from "@/lib/api";
-
-export type TripInput = {
-  current_location: string;
-  pickup_location: string;
-  dropoff_location: string;
-  cycle_used_hrs: number;
-};
+import {
+  locationAt,
+  suggestLocations,
+  type Coords,
+  type LocationSuggestion,
+  type PlanError,
+  type TripInput,
+  type TripPlan,
+} from "@/lib/api";
 
 type FieldKey = "current" | "pickup" | "dropoff";
 
@@ -16,12 +17,16 @@ type FieldProps = {
   id: string;
   label: string;
   value: string;
-  onChange: (v: string) => void;
+  /** `coords` is set when the text came from a suggestion or GPS. */
+  onChange: (v: string, coords?: Coords) => void;
   onBlur: () => void;
   placeholder: string;
   icon: React.ReactNode;
   error?: string;
   inputRef: React.RefObject<HTMLInputElement | null>;
+  className?: string;
+  /** Offer a "use my location" button while the field is empty. */
+  locate?: boolean;
 };
 
 function LocationField({
@@ -34,52 +39,77 @@ function LocationField({
   icon,
   error,
   inputRef,
+  className = "",
+  locate,
 }: FieldProps) {
   const [suggestions, setSuggestions] = useState<LocationSuggestion[]>([]);
   const [open, setOpen] = useState(false);
   const [highlighted, setHighlighted] = useState(-1);
   const [fetching, setFetching] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
-  const skipNextFetch = useRef(false);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Debounced suggestion fetch as the user types. Skipped right after a
-  // suggestion is picked, so selecting doesn't immediately reopen the list.
-  const fetchSuggestions = (query: string) => {
-    if (skipNextFetch.current) {
-      skipNextFetch.current = false;
-      return;
-    }
+  const cancelFetch = () => {
     clearTimeout(debounceRef.current);
-    if (query.length < 2) {
-      setSuggestions([]);
-      setOpen(false);
-      return;
-    }
+    abortRef.current?.abort();
+    setFetching(false);
+  };
+  useEffect(() => () => {
+    clearTimeout(debounceRef.current);
+    abortRef.current?.abort();
+  }, []);
+
+  const fetchSuggestions = (query: string) => {
+    cancelFetch();
+    // The old list answered a different question; don't leave it clickable.
+    setSuggestions([]);
+    setHighlighted(-1);
+    setOpen(false);
+    if (query.length < 2) return;
     debounceRef.current = setTimeout(async () => {
-      abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
       setFetching(true);
       try {
         const results = await suggestLocations(query, controller.signal);
         setSuggestions(results);
-        setOpen(results.length > 0);
-        setHighlighted(-1);
+        // They may have moved on while this was loading.
+        setOpen(results.length > 0 && document.activeElement === inputRef.current);
       } catch {
-        // aborted (superseded by a newer keystroke) or network error — ignore
+        // Superseded by a newer keystroke, or offline. Typing still works.
       } finally {
-        setFetching(false);
+        if (abortRef.current === controller) setFetching(false);
       }
     }, 250);
   };
 
   const selectSuggestion = (s: LocationSuggestion) => {
-    skipNextFetch.current = true;
-    onChange(s.label);
+    cancelFetch();
+    onChange(s.label, { lat: s.lat, lng: s.lng });
     setOpen(false);
     setSuggestions([]);
     setHighlighted(-1);
+  };
+
+  const useMyLocation = () => {
+    setFetching(true);
+    navigator.geolocation.getCurrentPosition(
+      async ({ coords }) => {
+        const here = { lat: coords.latitude, lng: coords.longitude };
+        try {
+          onChange((await locationAt(here)).label, here);
+        } catch {
+          onChange(`${here.lat.toFixed(4)}, ${here.lng.toFixed(4)}`, here);
+        }
+        setFetching(false);
+      },
+      () => {
+        // Denied or unavailable: hand them the keyboard instead.
+        setFetching(false);
+        inputRef.current?.focus();
+      },
+      { timeout: 10_000 }
+    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -107,8 +137,8 @@ function LocationField({
   const activeOptionId = highlighted >= 0 ? `${id}-option-${highlighted}` : undefined;
 
   return (
-    <div className="relative">
-      <label htmlFor={id} className="mb-2 block text-sm font-medium text-gray">
+    <div className={`relative ${className}`}>
+      <label htmlFor={id} className="mb-1.5 block text-sm font-medium text-gray">
         {label}
       </label>
       <div className="relative">
@@ -125,7 +155,8 @@ function LocationField({
           }}
           onFocus={() => suggestions.length > 0 && setOpen(true)}
           onBlur={() => {
-            setTimeout(() => setOpen(false), 120);
+            cancelFetch();
+            setOpen(false); // picking an option doesn't blur the field
             onBlur();
           }}
           onKeyDown={handleKeyDown}
@@ -138,7 +169,7 @@ function LocationField({
           aria-activedescendant={activeOptionId}
           aria-invalid={!!error}
           aria-describedby={error ? errorId : undefined}
-          className={`w-full rounded-lg border bg-black/40 py-3.5 pl-11 pr-9 text-base text-white placeholder:text-gray-dim transition-colors focus:outline-none ${
+          className={`w-full rounded-lg border bg-black/40 py-2.5 pl-11 pr-9 text-base text-white placeholder:text-gray-dim transition-colors focus:outline-none ${
             error ? "border-danger" : "border-hairline focus:border-green"
           }`}
         />
@@ -148,8 +179,7 @@ function LocationField({
             aria-hidden="true"
             className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 animate-spin text-gray-dim"
           />
-        ) : (
-          value && (
+        ) : value ? (
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -163,6 +193,17 @@ function LocationField({
               className="absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-gray-dim transition-colors hover:bg-white/5 hover:text-white"
             >
               <X size={14} />
+            </button>
+        ) : (
+          locate && (
+            <button
+              type="button"
+              onClick={useMyLocation}
+              aria-label="Use my current location"
+              title="Use my current location"
+              className="absolute right-1 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-green transition-colors hover:bg-white/5"
+            >
+              <LocateFixed size={15} />
             </button>
           )
         )}
@@ -201,18 +242,53 @@ function LocationField({
   );
 }
 
+type Place = { text: string; coords?: Coords };
+
+const FIELDS: { key: FieldKey; label: string; icon: React.ReactNode; missing: string }[] = [
+  { key: "current", label: "Current location", icon: <MapPin size={16} />, missing: "Where are you starting?" },
+  { key: "pickup", label: "Pickup", icon: <Package size={16} />, missing: "Add a pickup location." },
+  { key: "dropoff", label: "Dropoff", icon: <Warehouse size={16} />, missing: "Add a dropoff location." },
+];
+
+/** "YYYY-MM-DDTHH:MM" on this device's clock. */
+function localMinute(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 6 AM tomorrow, a sensible first suggestion. */
+function tomorrowMorning(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(6, 0);
+  return localMinute(d);
+}
+
 export function TripForm({
   onSubmit,
   loading,
+  error,
+  plan,
 }: {
+  /** The trip on screen; the form follows it, whoever planned it. */
+  plan?: TripPlan | null;
   onSubmit: (data: TripInput) => void | Promise<void>;
   loading?: boolean;
+  /** Server error; shown on its field when it names one. */
+  error?: PlanError | null;
 }) {
-  const [current, setCurrent] = useState("Dallas, TX");
-  const [pickup, setPickup] = useState("Tulsa, OK");
-  const [dropoff, setDropoff] = useState("Chicago, IL");
+  const [places, setPlaces] = useState<Record<FieldKey, Place>>({
+    current: { text: "Dallas, TX" },
+    pickup: { text: "Tulsa, OK" },
+    dropoff: { text: "Chicago, IL" },
+  });
   const [cycle, setCycle] = useState(22);
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [pickTime, setPickTime] = useState(false);
+  const [departure, setDeparture] = useState(""); // "" while half-typed
+  const [departureError, setDepartureError] = useState(false);
+  const departureRef = useRef<HTMLInputElement>(null);
+  const [slow, setSlow] = useState(false);
+  const [errors, setErrors] = useState<Partial<Record<FieldKey, string>>>({});
 
   const refs: Record<FieldKey, React.RefObject<HTMLInputElement | null>> = {
     current: useRef<HTMLInputElement>(null),
@@ -220,133 +296,170 @@ export function TripForm({
     dropoff: useRef<HTMLInputElement>(null),
   };
 
-  const fieldError = (key: FieldKey, values = { current, pickup, dropoff }) => {
-    const { current: c, pickup: p, dropoff: d } = values;
-    if (key === "current" && !c.trim()) return "Where are you starting?";
-    if (key === "pickup" && !p.trim()) return "Add a pickup location.";
-    if (key === "dropoff") {
-      if (!d.trim()) return "Add a dropoff location.";
-      if (p.trim() && p.trim().toLowerCase() === d.trim().toLowerCase())
-        return "Pickup and dropoff can't be the same.";
+  // "Edit" must open the trip on screen, including one from a link or from Rig.
+  useEffect(() => {
+    if (!plan) return;
+    const at = (kind: string): Coords | undefined => {
+      const stop = plan.stops.find((s) => s.kind === kind);
+      return stop && { lat: stop.lat, lng: stop.lng };
+    };
+    const [lng, lat] = plan.route_geometry[0].coordinates[0];
+    setPlaces({
+      current: { text: plan.inputs.current_location, coords: { lat, lng } },
+      pickup: { text: plan.inputs.pickup_location, coords: at("pickup") },
+      dropoff: { text: plan.inputs.dropoff_location, coords: at("dropoff") },
+    });
+    setCycle(plan.inputs.cycle_used_hrs);
+    setErrors({});
+    const start = plan.totals.departure.slice(0, 16);
+    const upcoming = start > localMinute(new Date());
+    setPickTime(upcoming);
+    setDeparture(upcoming ? start : "");
+  }, [plan]);
+
+  // The free routing service can take half a minute on coast-to-coast trips.
+  useEffect(() => {
+    if (!loading) return;
+    const timer = setTimeout(() => setSlow(true), 6000);
+    return () => {
+      clearTimeout(timer);
+      setSlow(false);
+    };
+  }, [loading]);
+
+  const problem = (key: FieldKey): string | undefined => {
+    const text = places[key].text.trim().toLowerCase();
+    if (!text) return FIELDS.find((f) => f.key === key)!.missing;
+    if (key === "dropoff" && text === places.pickup.text.trim().toLowerCase())
+      return "Pickup and dropoff can't be the same.";
+  };
+
+  useEffect(() => {
+    const key = FIELDS.find((f) => error?.field?.startsWith(f.key))?.key;
+    if (key && error) {
+      setErrors({ [key]: error.message });
+      refs[key].current?.focus();
     }
-    return undefined;
-  };
-
-  const validateOnBlur = (key: FieldKey) => {
-    const err = fieldError(key);
-    setErrors((prev) => {
-      const next = { ...prev };
-      if (err) next[key] = err;
-      else delete next[key];
-      return next;
-    });
-  };
-
-  const validateAll = () => {
-    const e: Record<string, string> = {};
-    (["current", "pickup", "dropoff"] as FieldKey[]).forEach((key) => {
-      const err = fieldError(key);
-      if (err) e[key] = err;
-    });
-    if (cycle < 0 || cycle > 70) e.cycle = "Cycle must be between 0 and 70 hours.";
-    setErrors(e);
-    return e;
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [error]);
 
   const handleSubmit = (ev: React.FormEvent) => {
     ev.preventDefault();
     if (loading) return;
-    const e = validateAll();
-    const firstInvalid = (["current", "pickup", "dropoff"] as FieldKey[]).find((key) => e[key]);
-    if (firstInvalid) {
-      refs[firstInvalid].current?.focus();
+    const found = Object.fromEntries(
+      FIELDS.map((f) => [f.key, problem(f.key)]).filter(([, message]) => message)
+    ) as Partial<Record<FieldKey, string>>;
+    setErrors(found);
+    const first = FIELDS.find((f) => found[f.key]);
+    if (first) {
+      refs[first.key].current?.focus();
       return;
     }
-    if (Object.keys(e).length > 0) return;
+    if (pickTime && !departure) {
+      setDepartureError(true);
+      departureRef.current?.focus();
+      return;
+    }
     onSubmit({
-      current_location: current.trim(),
-      pickup_location: pickup.trim(),
-      dropoff_location: dropoff.trim(),
+      current_location: places.current.text.trim(),
+      pickup_location: places.pickup.text.trim(),
+      dropoff_location: places.dropoff.text.trim(),
+      current_coords: places.current.coords,
+      pickup_coords: places.pickup.coords,
+      dropoff_coords: places.dropoff.coords,
       cycle_used_hrs: cycle,
+      start_time: pickTime ? departure : undefined,
     });
   };
 
+  const choice = (on: boolean) =>
+    `flex-1 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+      on ? "bg-green/15 text-white" : "text-gray hover:text-white"
+    }`;
+
   return (
-    <form onSubmit={handleSubmit} className="panel panel-glow p-6 sm:p-7" aria-busy={loading}>
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <span className="eyebrow">Dispatch Panel</span>
-          <h3 className="mt-1.5 text-xl font-bold tracking-tight text-white">Plan a haul</h3>
-        </div>
-        <span className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-gray-dim">
-          70 hr / 8 day
-        </span>
-      </div>
+    <form onSubmit={handleSubmit} noValidate className="panel p-5 sm:p-6" aria-busy={loading}>
+      <h2 className="mb-4 text-xl font-bold tracking-tight text-white">Plan a haul</h2>
 
       <fieldset disabled={loading} className="m-0 min-w-0 border-0 p-0 disabled:opacity-60">
-        <legend className="sr-only">Trip details — all fields required</legend>
-        <div className="space-y-4">
-          <LocationField
-            id="current"
-            label="Current location"
-            value={current}
-            onChange={setCurrent}
-            onBlur={() => validateOnBlur("current")}
-            placeholder="City, ST"
-            icon={<MapPin size={16} />}
-            error={errors.current}
-            inputRef={refs.current}
-          />
-          <LocationField
-            id="pickup"
-            label="Pickup"
-            value={pickup}
-            onChange={setPickup}
-            onBlur={() => validateOnBlur("pickup")}
-            placeholder="City, ST"
-            icon={<Package size={16} />}
-            error={errors.pickup}
-            inputRef={refs.pickup}
-          />
-          <LocationField
-            id="dropoff"
-            label="Dropoff"
-            value={dropoff}
-            onChange={setDropoff}
-            onBlur={() => validateOnBlur("dropoff")}
-            placeholder="City, ST"
-            icon={<Warehouse size={16} />}
-            error={errors.dropoff}
-            inputRef={refs.dropoff}
-          />
+        <legend className="sr-only">Trip details</legend>
+        <div className="grid gap-x-4 gap-y-3.5 sm:grid-cols-2">
+          {FIELDS.map((f) => (
+            <LocationField
+              key={f.key}
+              id={f.key}
+              label={f.label}
+              value={places[f.key].text}
+              onChange={(text, coords) => {
+                setPlaces((prev) => ({ ...prev, [f.key]: { text, coords } }));
+                setErrors((prev) => ({ ...prev, [f.key]: undefined }));
+              }}
+              onBlur={() => setErrors((prev) => ({ ...prev, [f.key]: prev[f.key] ?? problem(f.key) }))}
+              placeholder="City, ST or address"
+              icon={f.icon}
+              error={errors[f.key]}
+              inputRef={refs[f.key]}
+              className={f.key === "current" ? "sm:col-span-2" : ""}
+              locate={f.key === "current" && "geolocation" in navigator}
+            />
+          ))}
 
-          <div className="rounded-lg border border-hairline bg-black/30 p-4">
+          <div className="sm:col-span-2">
+            <span id="departure-label" className="mb-1.5 block text-sm font-medium text-gray">Departure</span>
+            <div className="flex flex-wrap gap-2">
+              <div role="group" aria-labelledby="departure-label" className="flex min-w-[13rem] flex-1 rounded-lg border border-hairline bg-black/40 p-1">
+                <button type="button" aria-pressed={!pickTime} onClick={() => setPickTime(false)} className={choice(!pickTime)}>
+                  Now
+                </button>
+                <button type="button" aria-pressed={pickTime} onClick={() => { setPickTime(true); setDeparture((d) => d || tomorrowMorning()); }} className={choice(pickTime)}>
+                  Pick a time
+                </button>
+              </div>
+              {pickTime && (
+                <input
+                  ref={departureRef}
+                  aria-invalid={departureError}
+                  aria-describedby={departureError ? "departure-error" : undefined}
+                  type="datetime-local"
+                  aria-label="Departure time, local to your starting point"
+                  value={departure}
+                  onChange={(e) => {
+                    setDeparture(e.target.value);
+                    setDepartureError(false);
+                  }}
+                  className="min-w-[13rem] flex-1 rounded-lg border border-hairline bg-black/40 px-3 py-2 text-sm text-white [color-scheme:dark] focus:border-green focus:outline-none"
+                />
+              )}
+            </div>
+            {pickTime && departureError && (
+              <p id="departure-error" role="alert" className="mt-1.5 text-xs text-danger">
+                Enter a full date and time, or choose Now.
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-lg border border-hairline bg-black/30 px-4 py-3 sm:col-span-2">
             <CycleDial value={cycle} onChange={setCycle} />
           </div>
         </div>
 
-        <button
-          type="submit"
-          className="group mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-green py-3.5 font-bold text-black transition-all duration-300 ease-haul hover:shadow-glow-lg disabled:cursor-not-allowed disabled:opacity-70"
-        >
+        <button type="submit" className="btn-primary group mt-5 w-full py-3 text-base">
           {loading ? (
             <>
               <Loader2 size={18} className="animate-spin" aria-hidden="true" />
-              Plotting your route…
+              {slow ? "Still routing. Long trips can take half a minute…" : "Plotting your route…"}
             </>
           ) : (
             <>
               Plan My Haul
-              <span className="transition-transform duration-300 ease-haul group-hover:translate-x-1">
-                →
-              </span>
+              <span aria-hidden="true" className="transition-transform duration-300 ease-haul group-hover:translate-x-1">→</span>
             </>
           )}
         </button>
       </fieldset>
 
       <div role="status" aria-live="polite" className="sr-only">
-        {loading ? "Plotting your route, please wait." : ""}
+        {loading ? (slow ? "Still routing. Long trips can take half a minute." : "Plotting your route, please wait.") : ""}
       </div>
     </form>
   );

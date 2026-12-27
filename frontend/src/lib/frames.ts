@@ -3,15 +3,11 @@
 export const HERO_FRAME_COUNT = 180;
 export const HERO_FRAME_PATTERN = "/frames/hero/frame-{NNNN}.webp";
 
+const MAX_WAIT_MS = 6000;
+
 export function heroFrameSrc(index1: number): string {
   return HERO_FRAME_PATTERN.replace("{NNNN}", String(index1).padStart(4, "0"));
 }
-
-export type FrameLoadState = {
-  images: HTMLImageElement[];
-  loaded: number;
-  total: number;
-};
 
 /**
  * Preload the hero sequence. First `eagerCount` frames resolve the returned
@@ -55,9 +51,12 @@ export function preloadHeroFrames(
     });
 
   const eager = Math.min(eagerCount, count);
-  const ready = Promise.all(
-    Array.from({ length: eager }, (_, i) => load(i))
-  ).then(() => {
+  const eagerDone = Promise.all(Array.from({ length: eager }, (_, i) => load(i)));
+  // On a slow connection, let people in and keep loading behind the page; the
+  // stage draws the nearest frame it has.
+  const patience = new Promise<void>((resolve) => setTimeout(resolve, MAX_WAIT_MS));
+  const ready = Promise.race([eagerDone, patience]).then(() => {});
+  eagerDone.then(() => {
     const idle =
       (window as any).requestIdleCallback ||
       ((cb: () => void) => setTimeout(cb, 1));

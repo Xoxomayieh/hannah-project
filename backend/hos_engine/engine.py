@@ -1,35 +1,56 @@
 """
-HOS (Hours of Service) Trip Planning Engine — FMCSA Part 395 compliant.
+HOS (Hours of Service) trip planning engine, FMCSA Part 395.
 
-Pure Python, zero Django imports. Designed to run identically in pytest and serverless.
-Reverse-geocoding is injected as a callable to maintain purity.
+Pure Python, no Django imports. Reverse geocoding is injected as a callable.
 
-Key regulations modeled (Property-carrying CMV, 70hr/8-day cycle):
-  - 11-hour driving limit per duty period
-  - 14-hour driving window from first on-duty
-  - 30-minute break required after 8 cumulative hours of driving
-  - 70-hour/8-day cycle limit
-  - 10-hour off-duty reset (resets 11h + 14h clocks)
-  - 34-hour restart (resets 70h cycle)
-  - Fuel stop every 1000 miles
-  - 30-minute pre-trip inspection at each day start
+Rules modeled (property-carrying driver, 70 h / 8 days, no adverse conditions):
+  - 11 hours of driving per shift
+  - no driving after the 14th hour since coming on duty
+  - 30 consecutive minutes off the wheel after 8 cumulative hours of driving;
+    on-duty stops (loading, fueling) count (FMCSA guide p. 10)
+  - no driving once 70 on-duty hours are used in the cycle
+  - 10 consecutive hours off resets the shift; 34 resets the cycle
+
+Trip assumptions:
+  - the driver starts rested, with `current_cycle_used` hours on the cycle
+  - none of those prior hours roll off mid-trip. Which day they were worked is
+    unknown, so the plan takes the conservative reading.
+  - fuel at least every 1,000 miles; 1 hour each for pickup and dropoff
+  - 30-minute pre-trip inspection at the start of every shift
+
+All clocks are whole minutes, which is also ELD resolution. That keeps every
+day's total at exactly 24 hours and leaves no float tolerances to tune.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, date
-from typing import List, Optional, Callable, Tuple, Dict
+from bisect import bisect_left
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, tzinfo
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .audit import ComplianceLimitCheck, ComplianceReport, audit_timeline
+
+__all__ = [
+    "HOSEngine", "RouteLeg", "DutyEvent", "DaySummary", "TripPlan",
+    "ComplianceLimitCheck", "ComplianceReport", "build_plan",
+    "interpolate_along_polyline",
+]
+
+OFF = "Off Duty"
+SLEEPER = "Sleeper Berth"
+DRIVING = "Driving"
+ON_DUTY = "On Duty"
 
 
 # ---------------------------------------------------------------------------
-# Data classes (pure Python — no Django, no ORM)
+# Data classes
 # ---------------------------------------------------------------------------
 
 @dataclass
 class RouteLeg:
-    """A single leg of a route (e.g. current→pickup, pickup→dropoff)."""
+    """A single leg of a route (current→pickup or pickup→dropoff)."""
     distance_miles: float
     duration_hours: float
     start_location: str
@@ -38,33 +59,35 @@ class RouteLeg:
     start_lng: float = 0.0
     end_lat: float = 0.0
     end_lng: float = 0.0
-    geometry: Optional[dict] = None  # GeoJSON LineString {type, coordinates[[lng,lat],...]}
+    geometry: Optional[dict] = None  # GeoJSON LineString, [lng, lat] pairs
 
 
 @dataclass
 class DutyEvent:
-    """A single duty status record on the driver's log."""
-    status: str       # 'Off Duty', 'Sleeper Berth', 'Driving', 'On Duty'
+    """One duty-status record. Position and location are where it *begins*."""
+    status: str
     start: datetime
     end: datetime
     duration_hours: float
-    location: str     # "City, ST" remark (reverse-geocoded)
+    location: str
     lat: float
     lng: float
     note: str
-    miles_start: float = 0.0   # cumulative odometer at event start
-    miles_end: float = 0.0     # cumulative odometer at event end
+    miles_start: float = 0.0
+    miles_end: float = 0.0
+    kind: str = ""  # pretrip, driving, pickup, dropoff, fuel, break, rest, restart, off
 
 
 @dataclass
 class DaySummary:
-    """Per-calendar-day rollup. Invariant: off + sleeper + driving + on_duty == 24.0."""
-    date: str                     # ISO date "YYYY-MM-DD"
+    """Per-calendar-day rollup. The four duty totals always sum to 24."""
+    date: str
     off_duty_hours: float = 0.0
     sleeper_berth_hours: float = 0.0
     driving_hours: float = 0.0
     on_duty_hours: float = 0.0
     total_miles: float = 0.0
+    cycle_used_hours: float = 0.0  # on the 70-hour clock at the end of the day
     events: List[DutyEvent] = field(default_factory=list)
 
     @property
@@ -74,61 +97,59 @@ class DaySummary:
 
 
 @dataclass
-class ComplianceLimitCheck:
-    """Result of checking one HOS limit."""
-    rule: str            # e.g. "11-Hour Driving Limit"
-    cfr_section: str     # e.g. "§395.3(a)(3)(i)"
-    limit_hours: float
-    used_hours: float
-    remaining_hours: float
-    passed: bool
-    note: str = ""
-
-
-@dataclass
-class ComplianceReport:
-    """Full compliance report for the trip."""
-    checks: List[ComplianceLimitCheck] = field(default_factory=list)
-    has_34hr_restart: bool = False
-    all_passed: bool = True
-
-
-@dataclass
 class TripPlan:
-    """Top-level output of the HOS engine."""
-    events: List[DutyEvent] = field(default_factory=list)
+    events: List[DutyEvent] = field(default_factory=list)  # midnight-split, padded to full days
+    stops: List[DutyEvent] = field(default_factory=list)   # every non-driving event, unsplit
     per_day: List[DaySummary] = field(default_factory=list)
     compliance: Optional[ComplianceReport] = None
     total_driving_hours: float = 0.0
     total_on_duty_hours: float = 0.0
     total_distance_miles: float = 0.0
     total_days: int = 0
+    start: Optional[datetime] = None
+    end: Optional[datetime] = None
 
 
 # ---------------------------------------------------------------------------
-# Geometry helpers — interpolate position along a GeoJSON LineString
+# Geometry
 # ---------------------------------------------------------------------------
 
 def _haversine_miles(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Great-circle distance in miles between two points."""
-    R = 3958.8  # Earth radius in miles
     dlat = math.radians(lat2 - lat1)
     dlng = math.radians(lng2 - lng1)
     a = (math.sin(dlat / 2) ** 2 +
          math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
          math.sin(dlng / 2) ** 2)
-    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return 3958.8 * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def _build_cumulative_distances(coords: List[List[float]]) -> List[float]:
-    """Build cumulative distance array (in miles) from GeoJSON coordinates [lng, lat]."""
-    dists = [0.0]
-    for i in range(1, len(coords)):
-        lng1, lat1 = coords[i - 1][0], coords[i - 1][1]
-        lng2, lat2 = coords[i][0], coords[i][1]
-        seg = _haversine_miles(lat1, lng1, lat2, lng2)
-        dists.append(dists[-1] + seg)
-    return dists
+class Track:
+    """A polyline that can be sampled by fraction of its length."""
+
+    def __init__(self, geometry: Optional[dict]):
+        self.coords = (geometry or {}).get("coordinates") or []
+        self.cumulative = [0.0] if self.coords else []
+        for (lng1, lat1, *_), (lng2, lat2, *_) in zip(self.coords, self.coords[1:]):
+            self.cumulative.append(
+                self.cumulative[-1] + _haversine_miles(lat1, lng1, lat2, lng2)
+            )
+
+    def __bool__(self) -> bool:
+        return bool(self.coords)
+
+    def at(self, fraction: float) -> Tuple[float, float]:
+        """(lat, lng) at `fraction` (0..1) of the way along."""
+        total = self.cumulative[-1]
+        target = max(0.0, min(1.0, fraction)) * total
+        i = bisect_left(self.cumulative, target)
+        if i == 0 or total == 0:
+            return self.coords[0][1], self.coords[0][0]
+        i = min(i, len(self.coords) - 1)
+        before, after = self.cumulative[i - 1], self.cumulative[i]
+        t = (target - before) / (after - before) if after > before else 0.0
+        (lng1, lat1, *_), (lng2, lat2, *_) = self.coords[i - 1], self.coords[i]
+        return lat1 + t * (lat2 - lat1), lng1 + t * (lng2 - lng1)
 
 
 def interpolate_along_polyline(
@@ -137,753 +158,347 @@ def interpolate_along_polyline(
     fallback_lat: float = 0.0,
     fallback_lng: float = 0.0,
 ) -> Tuple[float, float]:
-    """
-    Interpolate a lat/lng along a GeoJSON LineString at the given fraction [0..1].
-    Returns (lat, lng). Falls back to provided defaults if geometry is unavailable.
-    """
-    if not geometry or 'coordinates' not in geometry:
-        return (fallback_lat, fallback_lng)
-
-    coords = geometry['coordinates']
-    if len(coords) < 2:
-        if coords:
-            return (coords[0][1], coords[0][0])
-        return (fallback_lat, fallback_lng)
-
-    cum_dists = _build_cumulative_distances(coords)
-    total_dist = cum_dists[-1]
-    if total_dist == 0:
-        return (coords[0][1], coords[0][0])
-
-    target = fraction * total_dist
-    target = max(0.0, min(target, total_dist))
-
-    # Binary-ish search for the right segment
-    for i in range(1, len(cum_dists)):
-        if cum_dists[i] >= target:
-            seg_start = cum_dists[i - 1]
-            seg_len = cum_dists[i] - seg_start
-            if seg_len == 0:
-                t = 0.0
-            else:
-                t = (target - seg_start) / seg_len
-            lng1, lat1 = coords[i - 1][0], coords[i - 1][1]
-            lng2, lat2 = coords[i][0], coords[i][1]
-            lat = lat1 + t * (lat2 - lat1)
-            lng = lng1 + t * (lng2 - lng1)
-            return (lat, lng)
-
-    # Fallback: end of polyline
-    return (coords[-1][1], coords[-1][0])
+    """One-off sample of a GeoJSON LineString; fallback when there is no geometry."""
+    track = Track(geometry)
+    return track.at(fraction) if track else (fallback_lat, fallback_lng)
 
 
 # ---------------------------------------------------------------------------
-# HOS Engine
+# Engine
 # ---------------------------------------------------------------------------
 
-# Default no-op geocoder (returns coords as string)
-def _noop_geocoder(lat: float, lng: float) -> str:
+def _coords_label(lat: float, lng: float) -> str:
     return f"{lat:.4f}, {lng:.4f}"
 
 
 class HOSEngine:
     """
-    Generates a fully FMCSA-compliant HOS trip plan.
-
     Usage:
-        engine = HOSEngine(start_time, cycle_used, geocoder=my_reverse_geocode_fn)
-        engine.set_position(lat, lng, "Dallas, TX")
-        engine.process_leg(leg1, is_pickup=True, is_dropoff=False)
-        engine.process_leg(leg2, is_pickup=False, is_dropoff=True)
+        engine = HOSEngine(start_time, cycle_used, geocoder=reverse_geocode)
+        engine.process_leg(to_pickup, is_pickup=True, is_dropoff=False)
+        engine.process_leg(to_dropoff, is_pickup=False, is_dropoff=True)
         plan = engine.generate_plan()
+
+    `start_time` is wall-clock time at the driver's home terminal; the log uses
+    that clock throughout, even across time zones (FMCSA guide p. 16). Pass its
+    zone as `tz` so time off is stretched when the clocks spring forward.
     """
 
-    # HOS limits (Property-carrying CMV)
-    DRIVE_LIMIT = 11.0       # Max driving hours per duty period
-    WINDOW_LIMIT = 14.0      # Max on-duty window hours
-    BREAK_LIMIT = 8.0        # Must take 30-min break after this many drive hours
-    CYCLE_LIMIT = 70.0       # 70-hour/8-day cycle
-    REST_DURATION = 10.0     # Off-duty reset duration
-    RESTART_DURATION = 34.0  # Cycle restart duration
-    BREAK_DURATION = 0.5     # 30-minute break
-    PRETIP_DURATION = 0.5    # Pre-trip inspection (On Duty)
+    # Everything below is in minutes unless the name says otherwise.
+    DRIVE_LIMIT = 11 * 60
+    WINDOW_LIMIT = 14 * 60
+    BREAK_LIMIT = 8 * 60
+    CYCLE_LIMIT = 70 * 60
+
+    BREAK = 30
+    REST = 10 * 60
+    RESTART = 34 * 60
+    PRETRIP = 30
+    FUEL_STOP = 30
+    PICKUP = 60
+    DROPOFF = 60
+
     FUEL_INTERVAL_MILES = 1000.0
-    FUEL_STOP_DURATION = 0.5  # hours
-    PICKUP_DURATION = 1.0    # hours
-    DROPOFF_DURATION = 1.0   # hours
+    # With less driving than this left on the cycle, a stopped truck stays put
+    # and takes the 34-hour restart now, not a few miles down the road.
+    MIN_USEFUL_DRIVE = 2 * 60
 
     def __init__(
         self,
         start_time: datetime,
         current_cycle_used: float,
         geocoder: Optional[Callable[[float, float], str]] = None,
+        tz: Optional[tzinfo] = None,
     ):
-        self.start_time = start_time
-        self.current_time = start_time
+        self.tz = tz
+        self.now = start_time.replace(second=0, microsecond=0)
+        self.initial_cycle_hours = float(current_cycle_used)
+        self._geocoder = geocoder or _coords_label
 
-        # HOS clocks
-        self.drive_today = 0.0      # driving hours since last 10h reset
-        self.window_14 = 0.0        # on-duty window hours since last 10h reset
-        self.since_break = 0.0      # driving hours since last 30-min break
-        self.cycle_used = current_cycle_used  # 70h cycle accumulator
+        # Clocks. The cycle rounds up so a fractional input is never understated.
+        self.shift_drive = 0
+        self.shift_elapsed = 0
+        self.since_break = 0
+        self.cycle = math.ceil(round(current_cycle_used * 60, 6))
+        self._off_run = 0           # current unbroken off-duty/sleeper run
+        self._not_driving_run = 0   # current unbroken run away from the wheel
+        self._pretrip_done = False
+
         self.miles_since_fuel = 0.0
+        self.odometer = 0.0
 
-        # Position tracking
-        self.current_lat = 0.0
-        self.current_lng = 0.0
-        self.current_location = "Origin"
-        self.cumulative_miles = 0.0
+        self.lat = 0.0
+        self.lng = 0.0
+        self.location = "Origin"
 
-        # Current leg geometry for interpolation
-        self._current_leg_geometry: Optional[dict] = None
-        self._current_leg_miles: float = 0.0
-        self._leg_miles_consumed: float = 0.0
+        self._events: List[DutyEvent] = []
 
-        # Events list (raw, pre-midnight-split)
-        self._raw_events: List[DutyEvent] = []
-
-        # Reverse geocoder (injected to keep engine pure)
-        self._geocoder = geocoder or _noop_geocoder
-
-        # Track if we've done a pre-trip for the current duty period
-        self._day_pretrip_done = False
-        # Track if this is the very first action (initial pre-trip)
-        self._is_fresh_start = True
-
-    def set_position(self, lat: float, lng: float, location: str = ""):
-        """Set the current position (called before processing legs)."""
-        self.current_lat = lat
-        self.current_lng = lng
+    def set_position(self, lat: float, lng: float, location: str = "") -> None:
+        self.lat, self.lng = lat, lng
         if location:
-            self.current_location = location
+            self.location = location
 
-    def _geocode(self, lat: float, lng: float) -> str:
-        """Reverse-geocode coordinates to 'City, ST' using the injected geocoder."""
+    # -- recording ----------------------------------------------------------
+
+    def _describe(self, lat: float, lng: float) -> str:
         try:
             return self._geocoder(lat, lng)
         except Exception:
-            return f"{lat:.4f}, {lng:.4f}"
+            return _coords_label(lat, lng)
 
-    def _update_position_along_leg(self, miles_driven: float):
-        """Advance current position along the active leg geometry by miles_driven."""
-        if not self._current_leg_geometry or self._current_leg_miles <= 0:
+    def _record(self, status: str, minutes: int, note: str, kind: str,
+                miles: float = 0.0) -> None:
+        """Append an event at the current position and advance every clock."""
+        if status in (OFF, SLEEPER):
+            minutes += self._skipped_minutes(minutes)
+        end = self.now + timedelta(minutes=minutes)
+        self._events.append(DutyEvent(
+            status=status, start=self.now, end=end,
+            duration_hours=round(minutes / 60, 4),
+            location=self.location, lat=self.lat, lng=self.lng,
+            note=note, kind=kind,
+            miles_start=round(self.odometer, 2),
+            miles_end=round(self.odometer + miles, 2),
+        ))
+        self.now = end
+        self.odometer += miles
+        self.shift_elapsed += minutes
+
+        if status in (DRIVING, ON_DUTY):
+            self.cycle += minutes
+            self._off_run = 0
+        else:
+            self._off_run += minutes
+
+        if status == DRIVING:
+            self.shift_drive += minutes
+            self.since_break += minutes
+            self.miles_since_fuel += miles
+            self._not_driving_run = 0
+        else:
+            self._not_driving_run += minutes
+            if self._not_driving_run >= self.BREAK:
+                self.since_break = 0
+
+        if self._off_run >= self.REST:
+            self.shift_drive = self.shift_elapsed = self.since_break = 0
+            self._pretrip_done = False
+        if self._off_run >= self.RESTART:
+            self.cycle = 0
+
+    def _skipped_minutes(self, minutes: int) -> int:
+        """Wall-clock minutes that daylight saving removes from this stretch."""
+        if self.tz is None:
+            return 0
+        before = self.now.replace(tzinfo=self.tz).utcoffset()
+        after = (self.now + timedelta(minutes=minutes)).replace(tzinfo=self.tz).utcoffset()
+        return max(0, int((after - before).total_seconds() // 60))
+
+    # -- stops --------------------------------------------------------------
+
+    def _pretrip(self) -> None:
+        self._record(ON_DUTY, self.PRETRIP, "Pre-trip inspection", "pretrip")
+        self._pretrip_done = True
+
+    def _restart(self) -> None:
+        self._record(OFF, self.RESTART, "34-hour restart (70h cycle reset)", "restart")
+
+    def _end_shift(self, drive_minutes_left: int) -> None:
+        """10-hour rest, or the 34-hour restart if the cycle is nearly spent anyway."""
+        cycle_after_pretrip = self.CYCLE_LIMIT - self.cycle - self.PRETRIP
+        if cycle_after_pretrip < min(drive_minutes_left, self.MIN_USEFUL_DRIVE):
+            self._restart()
+        else:
+            self._record(SLEEPER, self.REST, "10-hour rest (daily reset)", "rest")
+
+    def _fuel(self) -> None:
+        self._record(ON_DUTY, self.FUEL_STOP, "Fuel stop", "fuel")
+        self.miles_since_fuel = 0.0
+
+    # -- driving ------------------------------------------------------------
+
+    def process_leg(self, leg: RouteLeg, is_pickup: bool, is_dropoff: bool) -> None:
+        """Drive one leg, stopping as the rules demand, then load or unload."""
+        if leg.start_lat or leg.start_lng:
+            self.lat, self.lng = leg.start_lat, leg.start_lng
+        self.location = leg.start_location or self.location
+
+        self._drive(leg)
+
+        if leg.end_lat or leg.end_lng:
+            self.lat, self.lng = leg.end_lat, leg.end_lng
+        self.location = leg.end_location or self.location
+
+        if is_pickup or is_dropoff:
+            if not self._pretrip_done:
+                self._pretrip()
+        if is_pickup:
+            self._record(ON_DUTY, self.PICKUP, f"Pickup at {leg.end_location}", "pickup")
+        if is_dropoff:
+            self._record(ON_DUTY, self.DROPOFF, f"Dropoff at {leg.end_location}", "dropoff")
+
+    def _drive(self, leg: RouteLeg) -> None:
+        remaining = leg.distance_miles
+        if remaining <= 0.01:
             return
+        minutes = leg.duration_hours * 60 if leg.duration_hours > 0 else remaining / 55 * 60
+        miles_per_minute = remaining / minutes
+        track = Track(leg.geometry)
 
-        self._leg_miles_consumed += miles_driven
-        fraction = min(self._leg_miles_consumed / self._current_leg_miles, 1.0)
-        lat, lng = interpolate_along_polyline(
-            self._current_leg_geometry, fraction,
-            self.current_lat, self.current_lng
-        )
-        self.current_lat = lat
-        self.current_lng = lng
-        self.current_location = self._geocode(lat, lng)
+        while remaining > 0.01:
+            to_finish = math.ceil(round(remaining / miles_per_minute, 6))
 
-    def _add_event(self, status: str, duration_hours: float, note: str,
-                   miles_delta: float = 0.0):
-        """
-        Add a duty event and update HOS clocks.
-        miles_delta: miles driven during this event (only for Driving events).
-        """
-        if duration_hours <= 0:
-            return
-
-        end_time = self.current_time + timedelta(hours=duration_hours)
-        location = self.current_location
-
-        event = DutyEvent(
-            status=status,
-            start=self.current_time,
-            end=end_time,
-            duration_hours=round(duration_hours, 4),
-            location=location,
-            lat=self.current_lat,
-            lng=self.current_lng,
-            note=note,
-            miles_start=round(self.cumulative_miles, 2),
-            miles_end=round(self.cumulative_miles + miles_delta, 2),
-        )
-        self._raw_events.append(event)
-        self.current_time = end_time
-        self.cumulative_miles += miles_delta
-
-        # Update HOS clocks
-        if status == 'Driving':
-            self.drive_today += duration_hours
-            self.window_14 += duration_hours
-            self.since_break += duration_hours
-            self.cycle_used += duration_hours
-        elif status == 'On Duty':
-            self.window_14 += duration_hours
-            self.cycle_used += duration_hours
-        elif status == 'Off Duty':
-            # A 30-min break resets the break clock
-            if duration_hours >= 0.5:
-                self.since_break = 0.0
-            self.window_14 += duration_hours
-        elif status == 'Sleeper Berth':
-            if duration_hours >= self.REST_DURATION:
-                # Full 10-hour rest resets daily clocks
-                self.drive_today = 0.0
-                self.window_14 = 0.0
-                self.since_break = 0.0
-                self._day_pretrip_done = False
-            else:
-                self.window_14 += duration_hours
-
-        # 34-hour restart resets everything
-        if status in ('Off Duty', 'Sleeper Berth') and duration_hours >= self.RESTART_DURATION:
-            self.cycle_used = 0.0
-            self.drive_today = 0.0
-            self.window_14 = 0.0
-            self.since_break = 0.0
-            self._day_pretrip_done = False
-
-    def _ensure_pretrip(self):
-        """Insert pre-trip inspection if we haven't done one for this duty period."""
-        if not self._day_pretrip_done:
-            self._add_event('On Duty', self.PRETIP_DURATION,
-                            "Pre-trip inspection")
-            self._day_pretrip_done = True
-
-    def _handle_constraint(self, constraint_key: str):
-        """Handle the binding HOS constraint that stopped driving."""
-        if constraint_key == 'cycle_70':
-            self._add_event('Off Duty', self.RESTART_DURATION,
-                            "34-hour restart (70h cycle reset)")
-        elif constraint_key in ('window_14', 'drive_11'):
-            self._add_event('Sleeper Berth', self.REST_DURATION,
-                            "10-hour rest (daily reset)")
-        elif constraint_key == 'break_8':
-            self._add_event('Off Duty', self.BREAK_DURATION,
-                            "30-minute break (§395.3 rest break)")
-        elif constraint_key == 'fuel':
-            self._add_event('On Duty', self.FUEL_STOP_DURATION, "Fuel stop")
-            self.miles_since_fuel = 0.0
-
-    def process_leg(self, leg: RouteLeg, is_pickup: bool, is_dropoff: bool):
-        """
-        Process a route leg, generating all necessary duty events.
-
-        Handles pre-trip inspection, pickup/dropoff activities, driving segments
-        with HOS constraint checking, fuel stops, breaks, and rest periods.
-        """
-        # Set up leg geometry for interpolation
-        self._current_leg_geometry = leg.geometry
-        self._current_leg_miles = leg.distance_miles
-        self._leg_miles_consumed = 0.0
-
-        # Set position to leg start
-        if leg.start_lat and leg.start_lng:
-            self.current_lat = leg.start_lat
-            self.current_lng = leg.start_lng
-        if leg.start_location:
-            self.current_location = self._geocode(
-                self.current_lat, self.current_lng
-            ) if (leg.start_lat and leg.start_lng) else leg.start_location
-
-        # Pre-trip inspection at day/duty-period start
-        self._ensure_pretrip()
-
-        # Process driving
-        remaining_dist = leg.distance_miles
-        speed = (leg.distance_miles / leg.duration_hours
-                 if leg.duration_hours > 0 else 55.0)
-
-        while remaining_dist > 0.01:  # Tolerance for floating-point
-            # Ensure pre-trip after any rest/restart
-            self._ensure_pretrip()
-
-            # Calculate available hours for each constraint
-            drive_left = max(0.0, self.DRIVE_LIMIT - self.drive_today)
-            window_left = max(0.0, self.WINDOW_LIMIT - self.window_14)
-            break_left = max(0.0, self.BREAK_LIMIT - self.since_break)
-            cycle_left = max(0.0, self.CYCLE_LIMIT - self.cycle_used)
-            fuel_dist_left = max(0.0, self.FUEL_INTERVAL_MILES - self.miles_since_fuel)
-            fuel_hrs_left = fuel_dist_left / speed if speed > 0 else float('inf')
-
-            limits = {
-                'drive_11': drive_left,
-                'window_14': window_left,
-                'break_8': break_left,
-                'cycle_70': cycle_left,
-                'fuel': fuel_hrs_left,
-            }
-
-            # Time needed to finish remaining distance
-            dist_hrs = remaining_dist / speed
-
-            # Find binding constraint
-            min_limit_key = min(limits, key=limits.get)
-            min_limit_hrs = limits[min_limit_key]
-
-            # If the binding constraint is already at 0, handle it before driving
-            if min_limit_hrs <= 0.001:
-                self._handle_constraint(min_limit_key)
+            cycle_left = self.CYCLE_LIMIT - self.cycle
+            usable = cycle_left - (0 if self._pretrip_done else self.PRETRIP)
+            stopped = not self._events or self._events[-1].status != DRIVING
+            if usable <= 0 or (stopped and usable < min(to_finish, self.MIN_USEFUL_DRIVE)):
+                self._restart()
+                continue
+            if not self._pretrip_done:
+                self._pretrip()
+                continue
+            shift_left = min(self.DRIVE_LIMIT - self.shift_drive,
+                             self.WINDOW_LIMIT - self.shift_elapsed)
+            if shift_left <= 0:
+                self._end_shift(to_finish)
+                continue
+            fuel_left = math.floor(round(
+                (self.FUEL_INTERVAL_MILES - self.miles_since_fuel) / miles_per_minute, 6))
+            if fuel_left <= 0:
+                self._fuel()
+                continue
+            break_left = self.BREAK_LIMIT - self.since_break
+            if break_left <= 0:
+                self._record(OFF, self.BREAK, "30-minute break", "break")
                 continue
 
-            # Drive for the shorter of: remaining distance or binding constraint
-            drive_duration = min(dist_hrs, min_limit_hrs)
+            # Splitting at midnight here means each log day starts at the
+            # truck's real position rather than where the segment began.
+            next_day = (self.now + timedelta(days=1)).replace(hour=0, minute=0)
+            to_midnight = int((next_day - self.now).total_seconds() // 60)
 
-            if drive_duration > 0.001:
-                miles_this_seg = drive_duration * speed
-                # Update position along the polyline
-                self._update_position_along_leg(miles_this_seg)
-                self._add_event('Driving', drive_duration, "Driving",
-                                miles_delta=miles_this_seg)
-                remaining_dist -= miles_this_seg
-                self.miles_since_fuel += miles_this_seg
+            stint = min(to_finish, shift_left, cycle_left, fuel_left, break_left, to_midnight)
+            miles = remaining if stint == to_finish else stint * miles_per_minute
+            self._record(DRIVING, stint, "Driving", "driving", miles)
+            remaining -= miles
 
-            # If we hit a constraint (not just finished the leg), handle it
-            if remaining_dist > 0.01 and drive_duration >= min_limit_hrs - 0.001:
-                self._handle_constraint(min_limit_key)
-
-        # Set final position to leg end
-        if leg.end_lat and leg.end_lng:
-            self.current_lat = leg.end_lat
-            self.current_lng = leg.end_lng
-            self.current_location = self._geocode(leg.end_lat, leg.end_lng)
-
-        # Pickup / Dropoff activity — happens on arrival at this leg's
-        # destination, not before departing from its start.
-        if is_pickup:
-            self._add_event('On Duty', self.PICKUP_DURATION,
-                            f"Pickup at {leg.end_location}")
-        if is_dropoff:
-            self._add_event('On Duty', self.DROPOFF_DURATION,
-                            f"Dropoff at {leg.end_location}")
-
-    # ------------------------------------------------------------------
-    # Midnight split + per-day rollup
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _split_at_midnight(events: List[DutyEvent]) -> List[DutyEvent]:
-        """
-        Split any event that crosses a local midnight boundary into two events,
-        so each event belongs to exactly one calendar day.
-        """
-        result: List[DutyEvent] = []
-        for ev in events:
-            current_start = ev.start
-            current_end = ev.end
-            current_miles_start = ev.miles_start
-            total_hours = (current_end - current_start).total_seconds() / 3600.0
-            total_miles = ev.miles_end - ev.miles_start
-
-            while current_start.date() < current_end.date():
-                # Find midnight
-                next_day = current_start.date() + timedelta(days=1)
-                midnight = datetime(next_day.year, next_day.month, next_day.day, tzinfo=current_start.tzinfo)
-
-                seg_hours = (midnight - current_start).total_seconds() / 3600.0
-                if total_hours > 0:
-                    fraction = seg_hours / total_hours
-                else:
-                    fraction = 0.0
-                seg_miles = total_miles * fraction
-
-                # Interpolate position at midnight
-                if total_hours > 0:
-                    frac_of_event = seg_hours / total_hours
-                else:
-                    frac_of_event = 0.0
-
-                # For the split segment, interpolate lat/lng
-                mid_lat = ev.lat + frac_of_event * (ev.lat - ev.lat)  # stays same
-                mid_lng = ev.lng + frac_of_event * (ev.lng - ev.lng)
-
-                result.append(DutyEvent(
-                    status=ev.status,
-                    start=current_start,
-                    end=midnight,
-                    duration_hours=round(seg_hours, 4),
-                    location=ev.location,
-                    lat=ev.lat,
-                    lng=ev.lng,
-                    note=ev.note,
-                    miles_start=round(current_miles_start, 2),
-                    miles_end=round(current_miles_start + seg_miles, 2),
-                ))
-
-                current_start = midnight
-                current_miles_start += seg_miles
-                total_hours -= seg_hours
-                total_miles -= seg_miles
-
-            # Remaining segment (same day as current_start)
-            if current_start < current_end:
-                seg_hours = (current_end - current_start).total_seconds() / 3600.0
-                result.append(DutyEvent(
-                    status=ev.status,
-                    start=current_start,
-                    end=current_end,
-                    duration_hours=round(seg_hours, 4),
-                    location=ev.location,
-                    lat=ev.lat,
-                    lng=ev.lng,
-                    note=ev.note,
-                    miles_start=round(current_miles_start, 2),
-                    miles_end=round(ev.miles_end, 2),
-                ))
-            elif current_start == current_end and not result:
-                # Zero-duration event (edge case)
-                result.append(ev)
-
-        return result
-
-    @staticmethod
-    def _pad_day_boundaries(events: List[DutyEvent]) -> List[DutyEvent]:
-        """
-        Ensure every calendar day covered by the trip is fully accounted for
-        (starts at 00:00 and ends at 24:00) by padding with Off Duty events.
-        This guarantees the totals=24 invariant.
-        """
-        if not events:
-            return events
-
-        result: List[DutyEvent] = []
-        first_start = events[0].start
-        last_end = events[-1].end
-
-        # Pad the start of the first day (if not starting at midnight)
-        first_day_midnight = datetime(
-            first_start.year, first_start.month, first_start.day, tzinfo=first_start.tzinfo
-        )
-        if first_start > first_day_midnight:
-            pad_hours = (first_start - first_day_midnight).total_seconds() / 3600.0
-            result.append(DutyEvent(
-                status='Off Duty',
-                start=first_day_midnight,
-                end=first_start,
-                duration_hours=round(pad_hours, 4),
-                location=events[0].location,
-                lat=events[0].lat,
-                lng=events[0].lng,
-                note="Off Duty (prior to trip start)",
-                miles_start=events[0].miles_start,
-                miles_end=events[0].miles_start,
-            ))
-
-        # Add all events
-        result.extend(events)
-
-        # Pad the end of the last day (if not ending at midnight)
-        last_day_end = datetime(
-            last_end.year, last_end.month, last_end.day, tzinfo=last_end.tzinfo
-        ) + timedelta(days=1)
-        if last_end < last_day_end:
-            pad_hours = (last_day_end - last_end).total_seconds() / 3600.0
-            result.append(DutyEvent(
-                status='Off Duty',
-                start=last_end,
-                end=last_day_end,
-                duration_hours=round(pad_hours, 4),
-                location=events[-1].location,
-                lat=events[-1].lat,
-                lng=events[-1].lng,
-                note="Off Duty (remainder of day)",
-                miles_start=events[-1].miles_end,
-                miles_end=events[-1].miles_end,
-            ))
-
-        return result
-
-    @staticmethod
-    def _build_per_day(events: List[DutyEvent]) -> List[DaySummary]:
-        """Group events by calendar day and compute per-day rollups."""
-        days: Dict[str, DaySummary] = {}
-
-        for ev in events:
-            day_key = ev.start.strftime('%Y-%m-%d')
-            if day_key not in days:
-                days[day_key] = DaySummary(date=day_key)
-
-            day = days[day_key]
-            day.events.append(ev)
-
-            if ev.status == 'Off Duty':
-                day.off_duty_hours += ev.duration_hours
-            elif ev.status == 'Sleeper Berth':
-                day.sleeper_berth_hours += ev.duration_hours
-            elif ev.status == 'Driving':
-                day.driving_hours += ev.duration_hours
-                day.total_miles += (ev.miles_end - ev.miles_start)
-            elif ev.status == 'On Duty':
-                day.on_duty_hours += ev.duration_hours
-
-        # Round all values
-        for day in days.values():
-            day.off_duty_hours = round(day.off_duty_hours, 4)
-            day.sleeper_berth_hours = round(day.sleeper_berth_hours, 4)
-            day.driving_hours = round(day.driving_hours, 4)
-            day.on_duty_hours = round(day.on_duty_hours, 4)
-            day.total_miles = round(day.total_miles, 2)
-
-        return sorted(days.values(), key=lambda d: d.date)
-
-    # ------------------------------------------------------------------
-    # Compliance report
-    # ------------------------------------------------------------------
-
-    def _build_compliance(self) -> ComplianceReport:
-        """Generate compliance report with checks for all 4 HOS limits."""
-        report = ComplianceReport()
-
-        # 11-hour driving limit
-        drive_remaining = max(0.0, self.DRIVE_LIMIT - self.drive_today)
-        report.checks.append(ComplianceLimitCheck(
-            rule="11-Hour Driving Limit",
-            cfr_section="§395.3(a)(3)(i)",
-            limit_hours=self.DRIVE_LIMIT,
-            used_hours=round(self.drive_today, 2),
-            remaining_hours=round(drive_remaining, 2),
-            passed=self.drive_today <= self.DRIVE_LIMIT + 0.01,
-            note=f"{drive_remaining:.1f}h driving remaining in current period",
-        ))
-
-        # 14-hour window
-        window_remaining = max(0.0, self.WINDOW_LIMIT - self.window_14)
-        report.checks.append(ComplianceLimitCheck(
-            rule="14-Hour Driving Window",
-            cfr_section="§395.3(a)(2)",
-            limit_hours=self.WINDOW_LIMIT,
-            used_hours=round(self.window_14, 2),
-            remaining_hours=round(window_remaining, 2),
-            passed=self.window_14 <= self.WINDOW_LIMIT + 0.01,
-            note=f"{window_remaining:.1f}h window remaining",
-        ))
-
-        # 30-minute break (8h driving)
-        break_remaining = max(0.0, self.BREAK_LIMIT - self.since_break)
-        report.checks.append(ComplianceLimitCheck(
-            rule="30-Minute Break Requirement",
-            cfr_section="§395.3(a)(3)(ii)",
-            limit_hours=self.BREAK_LIMIT,
-            used_hours=round(self.since_break, 2),
-            remaining_hours=round(break_remaining, 2),
-            passed=self.since_break <= self.BREAK_LIMIT + 0.01,
-            note=f"{break_remaining:.1f}h until break required",
-        ))
-
-        # 70-hour/8-day cycle
-        cycle_remaining = max(0.0, self.CYCLE_LIMIT - self.cycle_used)
-        report.checks.append(ComplianceLimitCheck(
-            rule="70-Hour/8-Day Cycle Limit",
-            cfr_section="§395.3(b)(2)",
-            limit_hours=self.CYCLE_LIMIT,
-            used_hours=round(self.cycle_used, 2),
-            remaining_hours=round(cycle_remaining, 2),
-            passed=self.cycle_used <= self.CYCLE_LIMIT + 0.01,
-            note=f"{cycle_remaining:.1f}h cycle remaining",
-        ))
-
-        # Check for 34-hr restarts
-        report.has_34hr_restart = any(
-            ev.note and '34-hour restart' in ev.note for ev in self._raw_events
-        )
-
-        report.all_passed = all(c.passed for c in report.checks)
-        return report
-
-    # ------------------------------------------------------------------
-    # Plan generation
-    # ------------------------------------------------------------------
+            if track and remaining > 0.01:
+                self.lat, self.lng = track.at(1 - remaining / leg.distance_miles)
+                self.location = self._describe(self.lat, self.lng)
 
     def generate_plan(self) -> TripPlan:
-        """
-        Generate the complete trip plan with:
-        - Midnight-split events
-        - Per-day rollups (with totals=24 invariant)
-        - Compliance report
-        """
-        # Step 1: Split events at midnight boundaries
-        split_events = self._split_at_midnight(self._raw_events)
-
-        # Step 2: Pad day boundaries so each day totals 24h
-        padded_events = self._pad_day_boundaries(split_events)
-
-        # Step 3: Build per-day rollups
-        per_day = self._build_per_day(padded_events)
-
-        # Step 4: Build compliance report
-        compliance = self._build_compliance()
-
-        # Step 5: Compute totals
-        total_driving = sum(
-            ev.duration_hours for ev in self._raw_events if ev.status == 'Driving'
-        )
-        total_on_duty = sum(
-            ev.duration_hours for ev in self._raw_events
-            if ev.status in ('Driving', 'On Duty')
-        )
-        total_miles = self.cumulative_miles
-
-        return TripPlan(
-            events=padded_events,
-            per_day=per_day,
-            compliance=compliance,
-            total_driving_hours=round(total_driving, 2),
-            total_on_duty_hours=round(total_on_duty, 2),
-            total_distance_miles=round(total_miles, 2),
-            total_days=len(per_day),
-        )
+        return build_plan(self._events, self.initial_cycle_hours, self.tz)
 
 
 # ---------------------------------------------------------------------------
-# Convenience: direct scenario builder (for the John Doe golden test)
+# Rollup
 # ---------------------------------------------------------------------------
 
-def build_john_doe_day(
-    start_time: Optional[datetime] = None,
-    geocoder: Optional[Callable[[float, float], str]] = None,
-) -> TripPlan:
-    """
-    Reproduce the FMCSA Driver's Guide sample day (John Doe, pp. 18-19).
+def build_plan(events: List[DutyEvent], cycle_used: float = 0.0,
+               tz: Optional[tzinfo] = None) -> TripPlan:
+    """Turn a contiguous list of duty events into log days, totals and an audit."""
+    if not events:
+        return TripPlan(compliance=audit_timeline([], cycle_used))
 
-    Timeline (local time):
-      00:00-06:00  Off Duty (6h)
-      06:00-06:15  On Duty - Pre-trip inspection (0.25h)
-      06:15-06:30  On Duty - Yard work / paperwork (0.25h)
-      06:30-10:15  Driving (3.75h)
-      10:15-10:30  On Duty - Unload (0.25h)
-      10:30-12:15  Driving (1.75h)
-      12:15-12:30  On Duty - Fuel stop (0.25h)
-      12:30-14:30  Driving (2.0h)
-      14:30-14:45  Sleeper Berth (0.25h)
-      14:45-15:00  On Duty - Post-trip / paperwork (0.25h)
-      15:00-16:30  Sleeper Berth (1.5h)
-      16:30-16:45  On Duty - Pre-trip inspection (0.25h)
-      16:45-17:00  Driving (0.25h)
-      17:00-19:45  On Duty - Load/unload / yard (2.75h)
-      19:45-24:00  Off Duty (4.25h)
+    full_days = _split_at_midnight(_pad_to_full_days(events))
+    per_day = _summarize_days(full_days, cycle_used, events[0].start)
+    driving = sum(e.duration_hours for e in events if e.status == DRIVING)
+    on_duty = sum(e.duration_hours for e in events if e.status == ON_DUTY)
 
-    Totals: Off Duty=10.25, Sleeper=1.75, Driving=7.75, On Duty=4.25 → but
-    the FMCSA sample shows Off=10, SB=1.75, Drive=7.75, OnDuty=4.5 = 24.
-    (Rounding to 15-min grid gives these totals.)
+    return TripPlan(
+        events=full_days,
+        stops=[e for e in events if e.status != DRIVING],
+        per_day=per_day,
+        compliance=audit_timeline(events, cycle_used, tz),
+        total_driving_hours=round(driving, 2),
+        total_on_duty_hours=round(driving + on_duty, 2),
+        total_distance_miles=round(events[-1].miles_end, 2),
+        total_days=len(per_day),
+        start=events[0].start,
+        end=events[-1].end,
+    )
 
-    We build exactly the FMCSA totals: Off=10, SB=1.75, Drive=7.75, OnDuty=4.5.
-    """
-    if start_time is None:
-        start_time = datetime(2023, 10, 1, 0, 0)
 
-    engine = HOSEngine(start_time, current_cycle_used=0.0, geocoder=geocoder)
-    engine.set_position(41.8781, -87.6298, "Chicago, IL")
-    engine._day_pretrip_done = True  # We'll manually add pre-trip
+def _midnight(moment: datetime) -> datetime:
+    return moment.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    # Midnight to 06:00 — Off Duty (6h)
-    engine._add_event('Off Duty', 6.0, "Off Duty (home)")
 
-    # 06:00-06:15 — Pre-trip inspection (0.25h On Duty)
-    engine._add_event('On Duty', 0.25, "Pre-trip inspection")
+def _pad_to_full_days(events: List[DutyEvent]) -> List[DutyEvent]:
+    """Off-duty filler before and after the trip so every log sheet covers 24 hours."""
+    first, last = events[0], events[-1]
+    padded = list(events)
 
-    # 06:15-06:30 — Yard work (0.25h On Duty)
-    engine._add_event('On Duty', 0.25, "Yard work / paperwork")
+    day_start = _midnight(first.start)
+    if first.start > day_start:
+        padded.insert(0, replace(
+            first, status=OFF, start=day_start, end=first.start, kind="off",
+            note="Off Duty (prior to trip start)", miles_end=first.miles_start,
+        ))
+    if last.end > _midnight(last.end):
+        padded.append(replace(
+            last, status=OFF, start=last.end, end=_midnight(last.end) + timedelta(days=1),
+            kind="off", note="Off Duty (remainder of day)", miles_start=last.miles_end,
+        ))
+    return padded
 
-    # 06:30-10:15 — Driving (3.75h)
-    engine._add_event('Driving', 3.75, "Driving", miles_delta=206.25)
 
-    # 10:15-10:30 — Unload (0.25h On Duty)
-    engine._add_event('On Duty', 0.25, "Unload cargo")
+def _split_at_midnight(events: List[DutyEvent]) -> List[DutyEvent]:
+    """Cut events at midnight so each belongs to one calendar day."""
+    result: List[DutyEvent] = []
+    for ev in events:
+        span = (ev.end - ev.start).total_seconds()
+        miles_per_second = (ev.miles_end - ev.miles_start) / span if span else 0.0
+        start = ev.start
+        while start < ev.end:
+            end = min(ev.end, _midnight(start) + timedelta(days=1))
 
-    # 10:30-12:15 — Driving (1.75h)
-    engine._add_event('Driving', 1.75, "Driving", miles_delta=96.25)
+            def odometer(moment: datetime) -> float:
+                elapsed = (moment - ev.start).total_seconds()
+                return round(ev.miles_start + miles_per_second * elapsed, 2)
 
-    # 12:15-12:30 — Fuel stop (0.25h On Duty)
-    engine._add_event('On Duty', 0.25, "Fuel stop")
+            result.append(replace(
+                ev, start=start, end=end,
+                duration_hours=round((end - start).total_seconds() / 3600, 4),
+                miles_start=odometer(start), miles_end=odometer(end),
+            ))
+            start = end
+    return result
 
-    # 12:30-14:30 — Driving (2.0h)
-    engine._add_event('Driving', 2.0, "Driving", miles_delta=110.0)
 
-    # 14:30-14:45 — Sleeper Berth (0.25h)
-    engine._add_event('Sleeper Berth', 0.25, "Sleeper Berth break")
+_DAY_FIELD = {
+    OFF: "off_duty_hours",
+    SLEEPER: "sleeper_berth_hours",
+    DRIVING: "driving_hours",
+    ON_DUTY: "on_duty_hours",
+}
 
-    # 14:45-15:00 — Post-trip / paperwork (0.25h On Duty)
-    engine._add_event('On Duty', 0.25, "Post-trip / paperwork")
 
-    # 15:00-16:30 — Sleeper Berth (1.5h)
-    engine._add_event('Sleeper Berth', 1.5, "Sleeper Berth rest")
+def _summarize_days(events: List[DutyEvent], cycle_used: float,
+                    trip_start: datetime) -> List[DaySummary]:
+    days: Dict[str, DaySummary] = {}
+    cycle, off_run = float(cycle_used), 0.0
 
-    # 16:30-16:45 — Pre-trip inspection (0.25h On Duty)
-    engine._add_event('On Duty', 0.25, "Pre-trip inspection")
+    for ev in events:
+        key = ev.start.date().isoformat()
+        day = days.setdefault(key, DaySummary(date=key))
+        day.events.append(ev)
+        hours = (ev.end - ev.start).total_seconds() / 3600
+        name = _DAY_FIELD[ev.status]
+        setattr(day, name, getattr(day, name) + hours)
+        day.total_miles += ev.miles_end - ev.miles_start
 
-    # 16:45-17:00 — Driving (0.25h)
-    engine._add_event('Driving', 0.25, "Driving", miles_delta=13.75)
+        if ev.status in (DRIVING, ON_DUTY):
+            cycle += hours
+            off_run = 0.0
+        else:
+            # Filler before departure isn't known rest, so it earns no restart.
+            off_run += 0.0 if ev.end <= trip_start else hours
+            if off_run >= HOSEngine.RESTART / 60:
+                cycle = 0.0
+        day.cycle_used_hours = round(cycle, 2)
 
-    # 17:00-19:45 — Load/unload / yard (2.75h On Duty)
-    engine._add_event('On Duty', 2.75, "Load/unload / yard work")
-
-    # 19:45-24:00 — Off Duty (4.25h) — but we need Off=10 total.
-    # 6h + 4h = 10h Off Duty  → so this block is 4.0h, not 4.25h.
-    # Wait: let's re-check the math.
-    # Off: 6.0 + 4.0 = 10.0  ✓
-    # SB: 0.25 + 1.5 = 1.75  ✓
-    # Drive: 3.75 + 1.75 + 2.0 + 0.25 = 7.75  ✓
-    # OnDuty: 0.25+0.25+0.25+0.25+0.25+0.25+0.25+2.75 = 4.5  ✓
-    # Total: 10+1.75+7.75+4.5 = 24.0  ✓
-    # So the last Off Duty block must be 4.0h (19:45→23:45? No, must end at midnight)
-    # Recalculate: sum of above = 6+0.25+0.25+3.75+0.25+1.75+0.25+2.0+0.25+0.25+1.5+0.25+0.25+2.75 = 19.75
-    # Remaining = 24 - 19.75 = 4.25. But we want Off=10 → 6+x=10 → x=4.
-    # If x=4.25, Off=10.25, not 10. Need to adjust.
-    #
-    # The FMCSA totals are 10/1.75/7.75/4.5 = 24.
-    # Let's reverse: On Duty total = 4.5, currently 0.25*6 + 2.75 = 1.5+2.75 = 4.25.
-    # Need 0.25 more On Duty. The yard work block should be 0.5h (06:15-06:45) not 0.25h.
-    # OR the load/unload is 3.0h not 2.75h.
-    # Let me recalculate with load/unload = 3.0h:
-    # Off: 6.0 + remaining
-    # OnDuty: 0.25+0.25+0.25+0.25+0.25+0.25+3.0 = 4.5  ✓
-    # Drive: 3.75+1.75+2.0+0.25 = 7.75 ✓
-    # SB: 0.25+1.5 = 1.75 ✓
-    # Sum so far: 4.5+7.75+1.75 = 14.0
-    # Driving ends at 17:00. Load/unload 3h → 20:00. Off=6+4=10 means last Off=4h → 20:00-24:00.
-    # Total: 6+0.25+0.25+3.75+0.25+1.75+0.25+2.0+0.25+0.25+1.5+0.25+0.25+3.0+4.0 = 24.0 ✓
-    # ✅ That works!
-    #
-    # But wait, we already added the events above. Let me fix the last two events.
-    # Actually, this is a builder function, let me just rebuild it properly.
-
-    # PROBLEM: we already added events. Let me clear and redo.
-    # Since this is a builder, I'll just fix it inline.
-
-    # Actually — the simplest approach: clear events and rebuild correctly.
-    engine._raw_events.clear()
-    engine.current_time = start_time
-    engine.cumulative_miles = 0.0
-
-    # Correct timeline for Off=10, SB=1.75, Drive=7.75, OnDuty=4.5 = 24:
-    #   00:00-06:00  Off Duty (6h)
-    #   06:00-06:15  On Duty - Pre-trip (0.25h)
-    #   06:15-06:30  On Duty - Yard work (0.25h)
-    #   06:30-10:15  Driving (3.75h)
-    #   10:15-10:30  On Duty - Unload (0.25h)
-    #   10:30-12:15  Driving (1.75h)
-    #   12:15-12:30  On Duty - Fuel (0.25h)
-    #   12:30-14:30  Driving (2.0h)
-    #   14:30-14:45  Sleeper Berth (0.25h)
-    #   14:45-15:00  On Duty - Post-trip (0.25h)
-    #   15:00-16:30  Sleeper Berth (1.5h)
-    #   16:30-16:45  On Duty - Pre-trip (0.25h)
-    #   16:45-17:00  Driving (0.25h)
-    #   17:00-20:00  On Duty - Load/unload (3.0h)
-    #   20:00-24:00  Off Duty (4.0h)
-    # Totals: Off=6+4=10, SB=0.25+1.5=1.75, Drive=3.75+1.75+2+0.25=7.75, OnDuty=0.25+0.25+0.25+0.25+0.25+0.25+3.0=4.5
-    # Grand total = 10+1.75+7.75+4.5 = 24.0 ✓
-
-    engine._add_event('Off Duty', 6.0, "Off Duty (home)")
-    engine._add_event('On Duty', 0.25, "Pre-trip inspection")
-    engine._add_event('On Duty', 0.25, "Yard work / paperwork")
-    engine._add_event('Driving', 3.75, "Driving", miles_delta=206.25)
-    engine._add_event('On Duty', 0.25, "Unload cargo")
-    engine._add_event('Driving', 1.75, "Driving", miles_delta=96.25)
-    engine._add_event('On Duty', 0.25, "Fuel stop")
-    engine._add_event('Driving', 2.0, "Driving", miles_delta=110.0)
-    engine._add_event('Sleeper Berth', 0.25, "Sleeper Berth break")
-    engine._add_event('On Duty', 0.25, "Post-trip / paperwork")
-    engine._add_event('Sleeper Berth', 1.5, "Sleeper Berth rest")
-    engine._add_event('On Duty', 0.25, "Pre-trip inspection")
-    engine._add_event('Driving', 0.25, "Driving", miles_delta=13.75)
-    engine._add_event('On Duty', 3.0, "Load/unload / yard work")
-    engine._add_event('Off Duty', 4.0, "Off Duty (end of day)")
-
-    return engine.generate_plan()
+    for day in days.values():
+        for name in _DAY_FIELD.values():
+            setattr(day, name, round(getattr(day, name), 4))
+        day.total_miles = round(day.total_miles, 2)
+    return list(days.values())

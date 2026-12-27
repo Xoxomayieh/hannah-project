@@ -21,9 +21,10 @@ Tests cover:
 
 import pytest
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from hos_engine.audit import audit_timeline
 from hos_engine.engine import (
-    HOSEngine, RouteLeg, DutyEvent, TripPlan, DaySummary,
-    ComplianceReport, build_john_doe_day,
+    HOSEngine, RouteLeg, DutyEvent, TripPlan, build_plan,
     interpolate_along_polyline, _haversine_miles,
 )
 
@@ -58,6 +59,40 @@ def make_leg(
         end_lng=end_lng,
         geometry=geometry,
     )
+
+
+def make_day(start, *blocks) -> list:
+    """Contiguous events from (status, hours, note[, miles]) blocks."""
+    events, now, odometer = [], start, 0.0
+    for status, hours, note, *miles in blocks:
+        end = now + timedelta(hours=hours)
+        driven = miles[0] if miles else 0.0
+        events.append(DutyEvent(status, now, end, hours, "X", 0, 0, note,
+                                odometer, odometer + driven))
+        now, odometer = end, odometer + driven
+    return events
+
+
+def build_john_doe_day() -> TripPlan:
+    """The worked example from the FMCSA Driver's Guide, pp. 18-19."""
+    return build_plan(make_day(
+        datetime(2023, 10, 1),
+        ('Off Duty', 6.0, "Home"),
+        ('On Duty', 0.25, "Pre-trip inspection"),
+        ('On Duty', 0.25, "Yard work / paperwork"),
+        ('Driving', 3.75, "Driving", 206.25),
+        ('On Duty', 0.25, "Unload cargo"),
+        ('Driving', 1.75, "Driving", 96.25),
+        ('On Duty', 0.25, "Fuel stop"),
+        ('Driving', 2.0, "Driving", 110.0),
+        ('Sleeper Berth', 0.25, "Sleeper berth"),
+        ('On Duty', 0.25, "Paperwork"),
+        ('Sleeper Berth', 1.5, "Sleeper berth"),
+        ('On Duty', 0.25, "Pre-trip inspection"),
+        ('Driving', 0.25, "Driving", 13.75),
+        ('On Duty', 3.0, "Load / unload"),
+        ('Off Duty', 4.0, "Home"),
+    ))
 
 
 def assert_totals_24(plan: TripPlan, tolerance=0.01):
@@ -118,8 +153,19 @@ class TestPreTripInspection:
 
 
 class TestDrivingLimits:
-    def test_14_hour_rule(self):
-        """Driving beyond 14h window triggers 10h rest."""
+    def test_14_hour_window_stops_driving(self):
+        """A long unload uses up the window well before 11 hours of driving."""
+        engine = make_engine()
+        engine._pretrip()
+        engine._record('On Duty', 6 * 60, "Detention", "pickup")
+        engine.process_leg(make_leg(distance=660.0, duration=12.0), False, False)
+        plan = engine.generate_plan()
+        assert [e.kind for e in plan.stops][:3] == ["pretrip", "pickup", "rest"]
+        rest = next(e for e in plan.stops if e.kind == "rest")
+        assert rest.start - plan.start == timedelta(hours=14)
+        assert rest.end - rest.start == timedelta(hours=10)
+
+    def test_long_drive_needs_a_rest(self):
         engine = make_engine()
         leg = make_leg(distance=660.0, duration=12.0, start="A", end="B")
         engine.process_leg(leg, is_pickup=True, is_dropoff=True)
@@ -222,25 +268,16 @@ class TestTimelineInvariants:
 class TestMidnightSplit:
     def test_event_crossing_midnight_is_split(self):
         """An event spanning midnight must be split into two."""
-        engine = make_engine(start_time=datetime(2023, 10, 1, 22, 0))
-        engine._day_pretrip_done = True
-        engine._add_event('Off Duty', 4.0, "Rest")  # 22:00 → 02:00 next day
-        plan = engine.generate_plan()
-        # Should have two Off Duty events around midnight
-        off_duty = [e for e in plan.events if e.status == 'Off Duty'
-                    and 'Rest' in e.note]
-        dates = set(e.start.date().isoformat() for e in off_duty)
-        assert len(dates) >= 2, "Should span two dates"
+        plan = build_plan(make_day(datetime(2023, 10, 1, 22, 0), ('Off Duty', 4.0, "Rest")))
+        rest = [e for e in plan.events if e.note == "Rest"]
+        assert [e.start.date().isoformat() for e in rest] == ["2023-10-01", "2023-10-02"]
 
-    def test_split_preserves_total_duration(self):
-        """Splitting preserves the total hours."""
-        engine = make_engine(start_time=datetime(2023, 10, 1, 20, 0))
-        engine._day_pretrip_done = True
-        engine._add_event('Driving', 6.0, "Driving", miles_delta=330.0)
-        plan = engine.generate_plan()
-        driving_events = [e for e in plan.events if e.status == 'Driving']
-        total_driving = sum(e.duration_hours for e in driving_events)
-        assert abs(total_driving - 6.0) < 0.01
+    def test_split_preserves_duration_and_miles(self):
+        plan = build_plan(make_day(
+            datetime(2023, 10, 1, 20, 0), ('Driving', 6.0, "Driving", 330.0)))
+        driving = [e for e in plan.events if e.status == 'Driving']
+        assert sum(e.duration_hours for e in driving) == pytest.approx(6.0)
+        assert [d.total_miles for d in plan.per_day] == [220.0, 110.0]
 
 
 # ---------------------------------------------------------------------------
@@ -255,9 +292,7 @@ class TestJohnDoe:
         """
         plan = build_john_doe_day()
 
-        # Day 1 contains the actual work day; day 2 is pure padding (Off Duty)
-        assert len(plan.per_day) >= 1
-        day = plan.per_day[0]  # Check the work day
+        day = plan.per_day[0]
 
         assert day.off_duty_hours == pytest.approx(10.0, abs=0.01), \
             f"Off Duty: expected 10.0, got {day.off_duty_hours}"
@@ -278,11 +313,9 @@ class TestJohnDoe:
     def test_john_doe_events_count(self):
         """John Doe day should have the expected number of events."""
         plan = build_john_doe_day()
-        # 15 explicit events + 1 padding event (Off Duty for remainder of day 2)
-        # The last Off Duty ends at midnight, padding adds a full day 2
-        assert len(plan.events) >= 15
-        # Day 1 should have exactly 15 events
-        assert len(plan.per_day[0].events) == 15
+        assert len(plan.events) == 15
+        # Ends exactly at midnight, so there is no phantom second day.
+        assert len(plan.per_day) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -484,35 +517,28 @@ class TestTripPlanTotals:
 # ---------------------------------------------------------------------------
 
 class TestGeocoderInjection:
-    def test_custom_geocoder_called(self):
-        """Custom geocoder should be called for location remarks."""
-        calls = []
-        def mock_geocoder(lat, lng):
-            calls.append((lat, lng))
-            return "MockCity, ST"
+    LONG_LEG = dict(
+        distance=1000.0, duration=18.0, start_lat=32.0, start_lng=-96.0,
+        end_lat=33.0, end_lng=-112.0,
+        geometry={"type": "LineString", "coordinates": [[-96, 32], [-112, 33]]},
+    )
 
-        engine = make_engine(geocoder=mock_geocoder)
-        engine.set_position(32.7767, -96.7970, "Dallas, TX")
-        leg = make_leg(
-            distance=100.0, duration=1.82,
-            start_lat=32.7767, start_lng=-96.7970,
-            end_lat=33.4484, end_lng=-112.074,
-        )
-        engine.process_leg(leg, is_pickup=True, is_dropoff=True)
-        plan = engine.generate_plan()
-        assert len(calls) > 0
+    def test_custom_geocoder_called(self):
+        """En-route stops are named by the geocoder; endpoints keep their labels."""
+        engine = make_engine(geocoder=lambda lat, lng: "MockCity, ST")
+        engine.process_leg(make_leg(**self.LONG_LEG), is_pickup=False, is_dropoff=True)
+        stops = engine.generate_plan().stops
+        assert stops[0].location == "A" and stops[-1].location == "B"
+        assert {s.location for s in stops[1:-1]} == {"MockCity, ST"}
 
     def test_geocoder_failure_graceful(self):
-        """If geocoder throws, should fall back to coordinates."""
+        """If the geocoder throws, fall back to coordinates."""
         def failing_geocoder(lat, lng):
             raise RuntimeError("Network error")
 
         engine = make_engine(geocoder=failing_geocoder)
-        leg = make_leg(distance=100.0)
-        engine.process_leg(leg, is_pickup=True, is_dropoff=True)
-        plan = engine.generate_plan()
-        # Should not crash; locations should have coordinate strings
-        assert plan is not None
+        engine.process_leg(make_leg(**self.LONG_LEG), is_pickup=False, is_dropoff=True)
+        assert engine.generate_plan().stops[1].location.startswith("32.")
 
 
 # ---------------------------------------------------------------------------
@@ -524,3 +550,163 @@ class TestHaversine:
         """Dallas to Houston is ~225 miles (great-circle)."""
         dist = _haversine_miles(32.7767, -96.7970, 29.7604, -95.3698)
         assert 215 < dist < 235
+
+
+# ---------------------------------------------------------------------------
+# Scheduling decisions
+# ---------------------------------------------------------------------------
+
+def plan_trip(*legs, cycle_used=0.0, start=datetime(2026, 1, 5, 8, 0)):
+    """Plan (miles, hours) legs: pickup after the first, dropoff after the last."""
+    engine = make_engine(start_time=start, cycle_used=cycle_used)
+    for i, (miles, hours) in enumerate(legs):
+        engine.process_leg(make_leg(miles, hours, start=f"S{i}", end=f"S{i + 1}"),
+                           is_pickup=i == 0, is_dropoff=i == len(legs) - 1)
+    return engine.generate_plan()
+
+
+def kinds(plan):
+    return [e.kind for e in plan.stops]
+
+
+class TestScheduling:
+    def test_pickup_counts_as_the_30_minute_break(self):
+        """Guide p. 10: loading satisfies the break; don't add another."""
+        plan = plan_trip((300, 5.5), (300, 5.4))
+        assert kinds(plan) == ["pretrip", "pickup", "dropoff"]
+
+    def test_fuel_stop_counts_as_the_30_minute_break(self):
+        # Fuel is due 7 h into the second shift, one hour before a break would be.
+        plan = plan_trip((0, 0), (1500, 1500 / 55))
+        shift = [e for e in plan.events if e.start >= next(
+            s.start for s in plan.stops if s.kind == "fuel")]
+        next_break = next((e for e in shift if e.kind == "break"), None)
+        if next_break:
+            fuel = next(e for e in shift if e.kind == "fuel")
+            driven = sum(e.duration_hours for e in shift
+                         if e.kind == "driving" and fuel.end <= e.start < next_break.start)
+            assert driven == pytest.approx(8.0, abs=0.02)
+        assert plan.compliance.all_passed
+
+    def test_exhausted_cycle_restarts_before_any_work(self):
+        """No pointless pre-trip right before a 34-hour restart."""
+        plan = plan_trip((55, 1), (55, 1), cycle_used=70)
+        assert kinds(plan) == ["restart", "pretrip", "pickup", "dropoff"]
+
+    def test_nearly_spent_cycle_skips_the_extra_10_hour_rest(self):
+        """Out of shift hours with minutes left on the cycle: go straight to 34."""
+        plan = plan_trip((0, 0), (1200, 20), cycle_used=70 - 12.5 - 0.6)
+        first_long_stop = next(k for k in kinds(plan) if k in ("rest", "restart"))
+        assert first_long_stop == "restart"
+
+    def test_unloading_past_70_hours_is_legal(self):
+        """The cycle limits driving, not work (guide p. 10)."""
+        plan = plan_trip((55, 1), (110, 2), cycle_used=65.5)
+        assert "restart" not in kinds(plan)
+        assert plan.per_day[-1].cycle_used_hours == 71.0
+        assert plan.compliance.all_passed
+
+    def test_events_record_where_they_begin(self):
+        """Log remarks name the place where the status changed (guide p. 17)."""
+        engine = make_engine(geocoder=lambda lat, lng: f"mile {round((lng + 100) * 100)}")
+        engine.process_leg(
+            make_leg(1000, 18, start="Start", end="End", start_lat=40, start_lng=-100,
+                     end_lat=40, end_lng=-90,
+                     geometry={"type": "LineString", "coordinates": [[-100, 40], [-90, 40]]}),
+            is_pickup=False, is_dropoff=True)
+        plan = engine.generate_plan()
+        driving = [e for e in plan.events if e.kind == "driving"]
+        assert driving[0].location == "Start"
+        for ev in driving[1:]:
+            assert ev.location == f"mile {round(ev.miles_start)}"
+
+    def test_cycle_total_resets_after_restart(self):
+        plan = plan_trip((55, 1), (55, 1), cycle_used=70)
+        assert plan.per_day[-1].cycle_used_hours == pytest.approx(4.5)
+
+
+class TestRandomTrips:
+    """The planner and the independent auditor must agree on every trip."""
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_invariants(self, seed):
+        import random
+        rng = random.Random(seed)
+        for _ in range(250):
+            legs = [(d := rng.choice([0, rng.uniform(1, 80), rng.uniform(80, 3200)]),
+                     d / rng.uniform(25, 68)) for _ in range(2)]
+            cycle = rng.choice([0, 70, round(rng.uniform(0, 70), 2)])
+            start = datetime(2026, 1, 5) + timedelta(minutes=rng.randrange(1440))
+            plan = plan_trip(*legs, cycle_used=cycle, start=start)
+            label = f"legs={legs} cycle={cycle} start={start}"
+
+            assert plan.compliance.all_passed, (label, plan.compliance)
+            assert plan.total_distance_miles == pytest.approx(sum(m for m, _ in legs), abs=0.1), label
+            for day in plan.per_day:
+                assert day.total_hours == pytest.approx(24, abs=0.001), label
+            for a, b in zip(plan.events, plan.events[1:]):
+                assert a.end == b.start, label
+            assert all(e.start.second == 0 for e in plan.events), label
+
+            since_fuel = 0.0
+            for ev in plan.events:
+                since_fuel = 0.0 if ev.kind == "fuel" else since_fuel + ev.miles_end - ev.miles_start
+                assert since_fuel <= 1001.5, label
+
+
+class TestNearlySpentCycle:
+    LEGS = [(257, 4.2), (690, 11)]
+
+    def plan(self, cycle, legs=LEGS):
+        engine = make_engine(cycle_used=cycle)
+        for i, (miles, hours) in enumerate(legs):
+            engine.process_leg(make_leg(miles, hours), is_pickup=i == 0, is_dropoff=i == 1)
+        return engine.generate_plan()
+
+    def test_restarts_before_leaving_not_down_the_road(self):
+        for cycle in (68, 69, 69.25, 69.5, 70):
+            assert self.plan(cycle).stops[0].kind == "restart", cycle
+
+    def test_more_hours_used_never_finishes_earlier_near_the_limit(self):
+        ends = [self.plan(c).end for c in (68, 69, 69.25, 69.5, 70)]
+        assert ends == sorted(ends)
+
+    def test_no_short_hop_after_loading(self):
+        stops = self.plan(68.4, [(0, 0), (690, 11)]).stops
+        assert [s.kind for s in stops[:3]] == ["pretrip", "pickup", "restart"]
+        assert stops[2].miles_start == 0
+
+    def test_a_short_trip_that_fits_still_goes(self):
+        assert "restart" not in [s.kind for s in self.plan(67, [(20, .4), (20, .4)]).stops]
+
+
+class TestDaylightSaving:
+    NEW_YORK = ZoneInfo("America/New_York")
+
+    def plan(self, start):
+        engine = HOSEngine(start, 0, tz=self.NEW_YORK)
+        engine.process_leg(make_leg(900, 14), is_pickup=False, is_dropoff=True)
+        return engine.generate_plan()
+
+    def test_rest_is_ten_real_hours_when_clocks_go_forward(self):
+        plan = self.plan(datetime(2026, 3, 7, 8, 0))
+        rest = next(s for s in plan.stops if s.kind == "rest")
+        real = rest.end.replace(tzinfo=self.NEW_YORK).timestamp() - rest.start.replace(tzinfo=self.NEW_YORK).timestamp()
+        assert real == 10 * 3600
+        assert plan.compliance.all_passed
+        assert all(d.total_hours == 24 for d in plan.per_day)
+
+    def test_auditor_catches_the_short_night(self):
+        engine = HOSEngine(datetime(2026, 3, 7, 8, 0), 0)  # no tz: wall-clock rest
+        engine.process_leg(make_leg(900, 14), is_pickup=False, is_dropoff=True)
+        assert audit_timeline(engine._events, 0).all_passed
+        assert not audit_timeline(engine._events, 0, self.NEW_YORK).all_passed
+
+
+def test_fuel_interval_and_rest_lengths_are_exact():
+    engine = make_engine()
+    engine.process_leg(make_leg(3500, 60), is_pickup=False, is_dropoff=True)
+    stops = engine.generate_plan().stops
+    fuel = [0] + [s.miles_start for s in stops if s.kind == "fuel"] + [3500]
+    assert all(b - a <= 1000 for a, b in zip(fuel, fuel[1:]))
+    assert {s.duration_hours for s in stops if s.kind == "rest"} == {10}
