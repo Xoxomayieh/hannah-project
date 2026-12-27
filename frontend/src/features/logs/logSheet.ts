@@ -1,241 +1,216 @@
 /**
- * ELD Daily Log — geometry + data module (pure, framework-free).
+ * Daily log geometry and data. Pure and framework-free.
  *
- * Turns a TripPlan into one "day sheet" per calendar day, faithful to the
- * FMCSA paper "Driver's Daily Log" grid (blank-paper-log.png). The grid
- * coordinates live here so the on-screen SVG and the PDF export stay identical.
+ * Turns a TripPlan into one sheet per calendar day, laid out like the FMCSA
+ * paper "Driver's Daily Log" (tasks/blank-paper-log.png). The screen and the
+ * PDF render from the same numbers.
  *
- * Timezone note: the backend already midnight-splits events and pads each day
- * so it tiles 00:00→24:00 *in the home-terminal clock encoded in the ISO
- * string*. We therefore read the wall-clock time straight from the string and
- * NEVER convert through `new Date()` (which would shift to the viewer's tz and
- * break the "day starts at 00:00" invariant).
+ * The server has already split events at midnight, so a sheet reads clock times
+ * straight from the ISO strings.
  */
 
 import type { DutyEvent, DutyStatus, PerDay, TripPlan } from "@/lib/api";
+import { KIND_LABEL } from "@/lib/eventVisuals";
 
 // ---------------------------------------------------------------------------
-// Grid geometry (SVG user units). One coordinate system, shared everywhere.
+// Grid geometry (SVG user units)
 // ---------------------------------------------------------------------------
 
-export const SHEET = { w: 1200, h: 780 } as const;
+export const SHEET = { w: 1200, h: 800, margin: 40 } as const;
+
+const HOUR_W = 40;
+const ROW_H = 36;
 
 export const GRID = {
-  x: 96, // left edge of the 24-hour grid
-  y: 300, // top edge of row 1 (Off Duty)
-  hourW: 44, // width of one hour column
-  rowH: 32, // height of one status row
-  get width() {
-    return this.hourW * 24;
-  },
-  get right() {
-    return this.x + this.width;
-  },
-  totalW: 48, // "Total Hours" column on the right
+  x: 136,
+  y: 250,
+  hourW: HOUR_W,
+  rowH: ROW_H,
+  width: HOUR_W * 24,
+  right: 136 + HOUR_W * 24,
+  bottom: 250 + ROW_H * 4,
+  totalW: 64,
 } as const;
 
-/** Row order top→bottom, exactly as on the paper log. */
-export const ROWS: { status: DutyStatus; label: string; sub?: string }[] = [
-  { status: "Off Duty", label: "1. Off Duty" },
-  { status: "Sleeper Berth", label: "2. Sleeper", sub: "Berth" },
-  { status: "Driving", label: "3. Driving" },
-  { status: "On Duty", label: "4. On Duty", sub: "(not driving)" },
+/** Row order top to bottom, as on the paper log. */
+export const ROWS: { status: DutyStatus; label: string; sub?: string; total: keyof DaySheet["totals"] }[] = [
+  { status: "Off Duty", label: "1. Off Duty", total: "off" },
+  { status: "Sleeper Berth", label: "2. Sleeper", sub: "Berth", total: "sleeper" },
+  { status: "Driving", label: "3. Driving", total: "driving" },
+  { status: "On Duty", label: "4. On Duty", sub: "(not driving)", total: "onDuty" },
 ];
 
-const ROW_INDEX: Record<DutyStatus, number> = {
-  "Off Duty": 0,
-  "Sleeper Berth": 1,
-  Driving: 2,
-  "On Duty": 3,
-};
-
-/** X pixel for a given minute-of-day [0..1440]. */
-export function xForMinute(min: number): number {
-  return GRID.x + (Math.max(0, Math.min(1440, min)) / 1440) * GRID.width;
+export function xForMinute(minute: number): number {
+  return GRID.x + (minute / 1440) * GRID.width;
 }
 
-/** Y pixel of a status row's center line. */
 export function yForStatus(status: DutyStatus): number {
-  return GRID.y + ROW_INDEX[status] * GRID.rowH + GRID.rowH / 2;
+  return GRID.y + (ROWS.findIndex((r) => r.status === status) + 0.5) * GRID.rowH;
 }
 
-// ---------------------------------------------------------------------------
-// Wall-clock parsing (tz-safe)
-// ---------------------------------------------------------------------------
-
-/** Date portion "YYYY-MM-DD" straight from the ISO string. */
-function isoDate(iso: string): string {
-  return iso.slice(0, 10);
-}
-
-/** Minutes-since-local-midnight read literally from the ISO string. */
-function isoMinutes(iso: string): number {
-  const m = iso.match(/T(\d{2}):(\d{2})(?::(\d{2}))?/);
-  if (!m) return 0;
-  const h = Number(m[1]);
-  const mm = Number(m[2]);
-  const ss = m[3] ? Number(m[3]) : 0;
-  return h * 60 + mm + ss / 60;
+function minuteOfDay(iso: string): number {
+  return Number(iso.slice(11, 13)) * 60 + Number(iso.slice(14, 16));
 }
 
 // ---------------------------------------------------------------------------
 // Day-sheet model
 // ---------------------------------------------------------------------------
 
-export type GridEvent = {
-  status: DutyStatus;
-  startMin: number; // 0..1440
-  endMin: number; // 0..1440 (1440 = midnight end-of-day)
-  note: string;
-  location: string;
-  milesStart: number;
-  milesEnd: number;
-};
-
 export type Remark = {
-  min: number; // minute-of-day of the duty change
-  label: string; // "Fuel — Barstow, CA"
+  minute: number;
+  text: string;
+  /** Where the label sits, nudged so neighbours don't overlap. */
+  labelX: number;
 };
 
 export type DaySheet = {
   date: string; // "YYYY-MM-DD"
-  dayIndex: number; // 1-based day number of the trip
-  events: GridEvent[];
-  /** Duty-line SVG path (the stair-step trace). */
+  dayIndex: number; // 1-based
   dutyPath: string;
   remarks: Remark[];
-  totals: {
-    off: number;
-    sleeper: number;
-    driving: number;
-    onDuty: number;
-    total: number; // == 24
-  };
-  milesToday: number;
+  totals: { off: number; sleeper: number; driving: number; onDuty: number; total: number };
+  miles: number;
   from: string;
   to: string;
+  recap: {
+    onDutyToday: number;
+    /** A: on the 70-hour clock at the end of today. */
+    cycleUsed: number;
+    /** B: 70 minus A. */
+    availableTomorrow: number;
+  };
 };
 
-const STATUS_TOTAL_KEY: Record<DutyStatus, keyof DaySheet["totals"]> = {
-  "Off Duty": "off",
-  "Sleeper Berth": "sleeper",
-  Driving: "driving",
-  "On Duty": "onDuty",
-};
+type Span = { event: DutyEvent; start: number; end: number };
 
-/** Short human label for a remark from an event's note/location. */
-function remarkLabel(ev: GridEvent): string {
-  const loc = ev.location && !/^-?\d/.test(ev.location) ? ev.location : "";
-  const note = ev.note.replace(/\s*\(.*?\)\s*/g, "").trim();
-  if (loc && note) return `${note} — ${loc}`;
-  return note || loc || ev.status;
+function dutyPath(spans: Span[]): string {
+  return spans
+    .map(({ event, start, end }, i) => {
+      const y = yForStatus(event.status);
+      return `${i === 0 ? "M" : "L"} ${xForMinute(start)} ${y} L ${xForMinute(end)} ${y}`;
+    })
+    .join(" ");
 }
 
-/** Build the stair-step duty line for a day. */
-function buildDutyPath(events: GridEvent[]): string {
-  if (events.length === 0) return "";
-  const segs: string[] = [];
-  events.forEach((ev, i) => {
-    const y = yForStatus(ev.status);
-    const x0 = xForMinute(ev.startMin);
-    const x1 = xForMinute(ev.endMin);
-    if (i === 0) segs.push(`M ${x0.toFixed(1)} ${y.toFixed(1)}`);
-    else segs.push(`L ${x0.toFixed(1)} ${y.toFixed(1)}`); // vertical connector
-    segs.push(`L ${x1.toFixed(1)} ${y.toFixed(1)}`); // horizontal run
-  });
-  return segs.join(" ");
-}
+const LABEL_GAP = 17;
 
-/** Group a plan's events into one DaySheet per calendar day. */
-export function buildDaySheets(plan: TripPlan): DaySheet[] {
-  const perDayByDate = new Map<string, PerDay>();
-  (plan.per_day ?? []).forEach((d) => perDayByDate.set(d.date, d));
-
-  // Group raw events by their start date (already midnight-split by the server).
-  const byDate = new Map<string, DutyEvent[]>();
-  for (const ev of plan.events) {
-    const d = isoDate(ev.start);
-    if (!byDate.has(d)) byDate.set(d, []);
-    byDate.get(d)!.push(ev);
+/** One remark per change of duty status: the place, then what happened. */
+function buildRemarks(spans: Span[], isFirstDay: boolean): Remark[] {
+  const remarks: Remark[] = [];
+  let previous: DutyStatus | null = null;
+  for (const { event, start } of spans) {
+    // Consecutive on-duty tasks (pre-trip, then loading) are each worth a note
+    // even though the line on the grid doesn't move.
+    const changed = event.status !== previous || event.status === "On Duty";
+    previous = event.status;
+    // Midnight isn't a change of status unless something really starts then.
+    const carriedOver = start === 0 && (!isFirstDay || event.kind === "off");
+    if (!changed || carriedOver) continue;
+    const what = event.kind === "off" ? "Off duty" : KIND_LABEL[event.kind];
+    remarks.push({ minute: start, text: `${event.location} · ${what}`, labelX: xForMinute(start) });
   }
 
-  const dates = [...byDate.keys()].sort();
-
-  return dates.map((date, idx) => {
-    const raw = byDate.get(date)!;
-    const gridEvents: GridEvent[] = raw.map((ev) => {
-      const startMin = isoMinutes(ev.start);
-      const endIso = ev.end;
-      // An event ending at 00:00 of the *next* day fills to 24:00 of this day.
-      const endMin = isoDate(endIso) > date ? 1440 : isoMinutes(endIso);
-      return {
-        status: ev.status,
-        startMin,
-        endMin: endMin <= startMin ? 1440 : endMin,
-        note: ev.note,
-        location: ev.location,
-        milesStart: ev.miles_start ?? 0,
-        milesEnd: ev.miles_end ?? 0,
-      };
-    });
-
-    // Totals — prefer the server's authoritative per-day rollup, else derive.
-    const pd = perDayByDate.get(date);
-    const totals = { off: 0, sleeper: 0, driving: 0, onDuty: 0, total: 0 };
-    if (pd) {
-      totals.off = pd.off_duty_hours;
-      totals.sleeper = pd.sleeper_berth_hours;
-      totals.driving = pd.driving_hours;
-      totals.onDuty = pd.on_duty_hours;
-      totals.total = pd.total_hours;
-    } else {
-      for (const ev of gridEvents) {
-        totals[STATUS_TOTAL_KEY[ev.status]] += (ev.endMin - ev.startMin) / 60;
-      }
-      totals.total = totals.off + totals.sleeper + totals.driving + totals.onDuty;
-    }
-
-    // Remarks: one per duty-status change (skip padding events).
-    const remarks: Remark[] = [];
-    let prev: DutyStatus | null = null;
-    for (const ev of gridEvents) {
-      const isPad = /prior to trip start|remainder of day/i.test(ev.note);
-      if (ev.status !== prev && !isPad) {
-        remarks.push({ min: ev.startMin, label: remarkLabel(ev) });
-      }
-      prev = ev.status;
-    }
-
-    const milesToday =
-      pd?.total_miles ??
-      gridEvents.reduce(
-        (s, e) => s + (e.status === "Driving" ? e.milesEnd - e.milesStart : 0),
-        0,
-      );
-
-    // From / To — first & last real (geocoded) locations of the day.
-    const realLocs = gridEvents
-      .map((e) => e.location)
-      .filter((l) => l && !/^-?\d/.test(l));
-    const from = realLocs[0] ?? gridEvents[0]?.location ?? "";
-    const to = realLocs[realLocs.length - 1] ?? from;
-
-    return {
-      date,
-      dayIndex: idx + 1,
-      events: gridEvents,
-      dutyPath: buildDutyPath(gridEvents),
-      remarks,
-      totals,
-      milesToday,
-      from,
-      to,
-    };
-  });
+  // Push crowded labels right, then pull back any that ran off the grid.
+  for (let i = 1; i < remarks.length; i++) {
+    remarks[i].labelX = Math.max(remarks[i].labelX, remarks[i - 1].labelX + LABEL_GAP);
+  }
+  let limit = GRID.right - 4;
+  for (let i = remarks.length - 1; i >= 0; i--) {
+    remarks[i].labelX = Math.min(remarks[i].labelX, limit);
+    limit = remarks[i].labelX - LABEL_GAP;
+  }
+  return remarks;
 }
 
-/** Pretty date for the sheet header, tz-safe (from the "YYYY-MM-DD" string). */
-export function formatSheetDate(date: string): { mm: string; dd: string; yyyy: string } {
-  const [y, m, d] = date.split("-");
-  return { mm: m, dd: d, yyyy: y };
+function buildSheet(day: PerDay, index: number, plan: TripPlan): DaySheet {
+  const spans: Span[] = plan.events
+    .filter((e) => e.start.slice(0, 10) === day.date)
+    .map((event) => ({
+      event,
+      start: minuteOfDay(event.start),
+      end: event.end.slice(0, 10) > day.date ? 1440 : minuteOfDay(event.end),
+    }));
+  const next = plan.events.find((e) => e.start.slice(0, 10) > day.date);
+
+  return {
+    date: day.date,
+    dayIndex: index + 1,
+    dutyPath: dutyPath(spans),
+    remarks: buildRemarks(spans, index === 0),
+    totals: {
+      off: day.off_duty_hours,
+      sleeper: day.sleeper_berth_hours,
+      driving: day.driving_hours,
+      onDuty: day.on_duty_hours,
+      total: day.total_hours,
+    },
+    miles: day.total_miles,
+    from: spans[0]?.event.location ?? "",
+    // Where the truck is at midnight: the next day opens there.
+    to: next?.location ?? spans[spans.length - 1]?.event.location ?? "",
+    recap: {
+      onDutyToday: day.driving_hours + day.on_duty_hours,
+      cycleUsed: day.cycle_used_hours,
+      availableTomorrow: Math.max(0, 70 - day.cycle_used_hours),
+    },
+  };
+}
+
+export function buildDaySheets(plan: TripPlan): DaySheet[] {
+  return plan.per_day.map((day, i) => buildSheet(day, i, plan));
+}
+
+// ---------------------------------------------------------------------------
+// Header details only the driver knows
+// ---------------------------------------------------------------------------
+
+export type LogDetails = {
+  driver: string;
+  coDriver: string;
+  carrier: string;
+  mainOffice: string;
+  homeTerminal: string;
+  vehicle: string;
+  shippingDoc: string;
+  shipper: string;
+};
+
+export const EMPTY_DETAILS: LogDetails = {
+  driver: "",
+  coDriver: "",
+  carrier: "",
+  mainOffice: "",
+  homeTerminal: "",
+  vehicle: "",
+  shippingDoc: "",
+  shipper: "",
+};
+
+export const DETAIL_FIELDS: { key: keyof LogDetails; label: string; placeholder: string }[] = [
+  { key: "driver", label: "Driver name", placeholder: "Full legal name" },
+  { key: "coDriver", label: "Co-driver", placeholder: "If you have one" },
+  { key: "carrier", label: "Carrier", placeholder: "Motor carrier name" },
+  { key: "mainOffice", label: "Main office", placeholder: "City, ST" },
+  { key: "homeTerminal", label: "Home terminal", placeholder: "City, ST" },
+  { key: "vehicle", label: "Truck / trailer no.", placeholder: "Unit numbers or plates" },
+  { key: "shippingDoc", label: "Shipping document no.", placeholder: "BOL or manifest" },
+  { key: "shipper", label: "Shipper and commodity", placeholder: "Who and what you're hauling" },
+];
+
+const STORAGE_KEY = "haulr.logDetails";
+
+export function loadDetails(): LogDetails {
+  try {
+    return { ...EMPTY_DETAILS, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}") };
+  } catch {
+    return EMPTY_DETAILS;
+  }
+}
+
+export function saveDetails(details: LogDetails): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(details));
+  } catch {
+    /* private browsing: details last for this visit only */
+  }
 }

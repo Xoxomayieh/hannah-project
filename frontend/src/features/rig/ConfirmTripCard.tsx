@@ -1,9 +1,10 @@
 import React from "react";
 import { Check, X, MapPin, Play, Clock } from "lucide-react";
-import type { PendingTripParams } from "@/lib/uiActionBus";
+import { formatDateTime } from "@/lib/time";
+import type { TripParams } from "./chatService";
 
 interface ConfirmTripCardProps {
-  params: PendingTripParams;
+  params: TripParams;
   onConfirm: () => void;
   onCancel: () => void;
   disabled?: boolean;
@@ -20,7 +21,7 @@ export const ConfirmTripCard: React.FC<ConfirmTripCardProps> = ({
       <div className="flex items-center gap-2 border-b border-hairline pb-2.5">
         <Play size={14} className="text-green animate-pulse" />
         <h4 className="font-mono text-xs font-bold uppercase tracking-wider text-white">
-          Trip Confirmation Required
+          Plan this trip?
         </h4>
       </div>
 
@@ -56,6 +57,16 @@ export const ConfirmTripCard: React.FC<ConfirmTripCardProps> = ({
             <div className="font-mono font-semibold text-white">{params.cycle_used_hrs} hrs</div>
           </div>
         </div>
+
+        {params.start_time && (
+          <div className="flex items-start gap-2.5">
+            <Clock size={14} className="mt-0.5 shrink-0 text-gray" />
+            <div className="min-w-0">
+              <div className="font-mono text-[0.65rem] uppercase tracking-wider text-gray-dim">Departure</div>
+              <div className="font-semibold text-white">{formatDateTime(params.start_time)}</div>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="mt-4 flex items-center gap-2 border-t border-hairline pt-3">
@@ -65,7 +76,7 @@ export const ConfirmTripCard: React.FC<ConfirmTripCardProps> = ({
           className="flex flex-1 items-center justify-center gap-1.5 rounded bg-green px-3 py-1.5 font-mono text-xs font-bold text-black transition-transform active:scale-[0.98] hover:bg-green-bright disabled:opacity-50 disabled:pointer-events-none"
         >
           <Check size={12} />
-          Confirm Plan
+          Plan it
         </button>
         <button
           onClick={onCancel}

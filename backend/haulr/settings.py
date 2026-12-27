@@ -10,24 +10,60 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
+import os
+import secrets
 from pathlib import Path
+
+import dj_database_url
+from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Before anything reads the environment, or values in .env are ignored.
+load_dotenv(BASE_DIR / '.env')
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
-import os
+def _env_list(name: str) -> list[str]:
+    return [item.strip() for item in os.environ.get(name, '').split(',') if item.strip()]
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-v@7$(vp&qr28zv(uqu!hnv1*4m8ckzs*zh*7i++!s6u898=%j1')
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.environ.get('DEBUG', 'True') == 'True'
+# Vercel sets VERCEL=1, so a deployment is never in debug mode by accident.
+ON_VERCEL = bool(os.environ.get('VERCEL'))
+DEBUG = os.environ.get('DEBUG', str(not ON_VERCEL)).lower() == 'true'
 
-ALLOWED_HOSTS = ['*']  # In production, restrict this to your actual Vercel domain
+# Without SECRET_KEY each process invents its own, which is fine for the public
+# API (it signs nothing) but logs admin users out. Set one to use /admin/.
+SECRET_KEY = os.environ.get('SECRET_KEY') or (
+    'django-insecure-local-development-only' if DEBUG else secrets.token_urlsafe(50)
+)
+
+ALLOWED_HOSTS = _env_list('ALLOWED_HOSTS') or ['*']
+
+# The deployed frontend is same-origin. List other origins here only if the
+# frontend is hosted separately.
+CORS_ALLOW_ALL_ORIGINS = DEBUG
+CORS_ALLOWED_ORIGINS = _env_list('CORS_ALLOWED_ORIGINS')
+CSRF_TRUSTED_ORIGINS = _env_list('CSRF_TRUSTED_ORIGINS')
+
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+
+REST_FRAMEWORK = {
+    'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
+    # The API is anonymous; skipping session auth also skips a database lookup.
+    'DEFAULT_AUTHENTICATION_CLASSES': [],
+    'UNAUTHENTICATED_USER': None,
+}
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {'console': {'class': 'logging.StreamHandler'}},
+    'root': {'handlers': ['console'], 'level': 'WARNING'},
+}
 
 
 # Application definition
@@ -81,19 +117,13 @@ WSGI_APPLICATION = 'haulr.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-import dj_database_url
-import os
-from dotenv import load_dotenv
-
-load_dotenv()
-
 # Fall back to SQLite if DATABASE_URL is unset, has a placeholder password,
-# or is explicitly set to use sqlite.
+# or is just "sqlite". A full sqlite:///path URL is honoured.
 _db_url = os.environ.get('DATABASE_URL', '')
 _use_sqlite = (
     not _db_url
     or 'YOUR_PASSWORD' in _db_url
-    or _db_url.startswith('sqlite')
+    or _db_url.rstrip(':/') == 'sqlite'
 )
 
 if _use_sqlite:
@@ -110,10 +140,6 @@ else:
             conn_max_age=0
         )
     }
-
-
-CORS_ALLOW_ALL_ORIGINS = True  # For dev, tighten for prod
-
 
 
 # Password validation
@@ -150,5 +176,7 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.0/howto/static-files/
 
-STATIC_URL = 'static/'
-STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+# Vercel doesn't run collectstatic; serve the admin's CSS from the packages.
+WHITENOISE_USE_FINDERS = True

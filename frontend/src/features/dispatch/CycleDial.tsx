@@ -50,7 +50,7 @@ export function CycleDial({ value, onChange, max = 70 }: Props) {
 
   return (
     <div className="flex items-center gap-5">
-      <div className="relative h-[120px] w-[120px] shrink-0">
+      <div className="relative h-[104px] w-[104px] shrink-0">
         <svg viewBox="0 0 120 120" className="h-full w-full -rotate-0" aria-hidden="true">
           <circle
             cx={CX}

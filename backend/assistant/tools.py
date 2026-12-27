@@ -1,22 +1,28 @@
-import os
+"""
+Tools Rig can call.
+
+Tools that put something on screen return (content, artifact): the model reads
+the short `content`, and the view forwards `artifact` to the browser. The full
+plan stays out of the prompt; its route line alone is thousands of points.
+"""
+
 import json
+import logging
+import os
+from datetime import datetime
+
 from langchain_core.tools import tool
-from trips.services import run_trip_planning
-from trips.models import Trip, DutyEvent
-from core.services import geocode
-from supabase import create_client, Client
+
+from core.services import ServiceUnavailable, geocode
+from trips.models import Trip
+from trips.services import PlanningError, run_trip_planning
 
 from .rag import search_documents
 
-# Initialize Supabase client
-supabase_url = os.environ.get("SUPABASE_URL")
-supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
-supabase: Client = None
-if supabase_url and supabase_key:
-    supabase = create_client(supabase_url, supabase_key)
+logger = logging.getLogger(__name__)
 
 # Lazy Gemini (google-genai) client for web-search grounding. Reuses the same
-# GEMINI_API_KEY — no extra provider/key required.
+# GEMINI_API_KEY, so no extra provider or key is required.
 _genai_client = None
 
 
@@ -30,153 +36,141 @@ def _get_genai_client():
             from google import genai
             _genai_client = genai.Client(api_key=key)
         except Exception:
+            logger.exception("Could not create the Gemini client")
             return None
     return _genai_client
 
-@tool
-def plan_trip(current_location: str, pickup_location: str, dropoff_location: str, cycle_used_hrs: float) -> str:
+
+def _error(message: str) -> str:
+    return json.dumps({"status": "error", "message": message})
+
+
+def _saved_plan(trip_id: str):
+    trip = Trip.objects.filter(public_id=str(trip_id), plan__isnull=False).first()
+    return trip.plan if trip else None
+
+
+def summarize_plan(plan: dict) -> dict:
+    """What the model needs to talk about a trip, without the map geometry."""
+    return {
+        "trip_id": plan["trip_id"],
+        "timezone": plan["timezone"],
+        "inputs": plan["inputs"],
+        "totals": plan["totals"],
+        "stops": [
+            {k: stop[k] for k in ("kind", "start", "end", "location")}
+            for stop in plan["stops"]
+        ],
+        "compliance": {
+            "all_passed": plan["compliance"]["all_passed"],
+            "checks": [
+                {k: c[k] for k in ("rule", "cfr_section", "limit_hours", "used_hours", "passed")}
+                for c in plan["compliance"]["checks"]
+            ],
+        },
+    }
+
+
+@tool(response_format="content_and_artifact")
+def plan_trip(current_location: str, pickup_location: str, dropoff_location: str,
+              cycle_used_hrs: float, start_time: str = ""):
     """
     Plan a compliant trucking route and generate daily logs based on Hours of Service (HOS) rules.
-    
+
     Args:
         current_location: Starting location (e.g. "Dallas, TX").
         pickup_location: Pickup location (e.g. "Tulsa, OK").
         dropoff_location: Dropoff destination (e.g. "Chicago, IL").
         cycle_used_hrs: Accumulated hours used on the 70-hour rolling cycle (0-70).
+        start_time: Optional departure in local time, "YYYY-MM-DDTHH:MM". Leave empty to leave now.
     """
     try:
-        plan = run_trip_planning(current_location, pickup_location, dropoff_location, float(cycle_used_hrs))
-        return json.dumps({
-            "status": "success",
-            "message": f"Successfully planned trip from {current_location} to {dropoff_location} via {pickup_location}.",
-            "trip_id": plan["trip_id"],
-            "totals": plan["totals"],
-            "compliance_summary": {
-                "all_passed": plan["compliance"]["all_passed"] if plan["compliance"] else True,
-                "has_34hr_restart": plan["compliance"]["has_34hr_restart"] if plan["compliance"] else False,
-            },
-            # Return raw planning data so the SSE stream can parse it for RENDER_TRIP
-            "raw_plan": plan
-        })
-    except Exception as e:
-        return json.dumps({
-            "status": "error",
-            "message": str(e)
-        })
+        departure = datetime.fromisoformat(start_time) if start_time else None
+    except ValueError:
+        return _error("start_time must look like 2026-01-31T08:00."), None
+    try:
+        plan = run_trip_planning(current_location, pickup_location, dropoff_location,
+                                 float(cycle_used_hrs), start_time=departure)
+    except (PlanningError, ServiceUnavailable) as e:
+        return _error(str(e)), None
+    return json.dumps({"status": "success", **summarize_plan(plan)}), {"plan": plan}
+
 
 @tool
 def geocode_location(query: str) -> str:
     """
     Geocode a location query to its latitude and longitude coordinates.
-    
+
     Args:
         query: The place name (e.g. "Chicago, IL").
     """
-    coords = geocode(query)
-    if coords:
-        return json.dumps({"status": "success", "lat": coords["lat"], "lng": coords["lng"], "name": coords["name"]})
-    return json.dumps({"status": "error", "message": f"Could not geocode location: '{query}'"})
+    try:
+        found = geocode(query)
+    except ServiceUnavailable as e:
+        return _error(str(e))
+    if not found:
+        return _error(f"Could not find '{query}'.")
+    return json.dumps({"status": "success", **found})
+
+
+@tool(response_format="content_and_artifact")
+def get_trip_logs(trip_id: str, day: int = 0):
+    """
+    Read the daily logs of a planned trip and open them on the driver's screen.
+
+    Args:
+        trip_id: The trip_id returned by plan_trip or given in the on-screen trip context.
+        day: 1-indexed day of the trip, or 0 for every day.
+    """
+    plan = _saved_plan(trip_id)
+    if not plan:
+        return _error(f"Trip {trip_id} not found."), None
+    days = plan["per_day"]
+    if day and not 1 <= day <= len(days):
+        return _error(f"This trip has {len(days)} log days."), None
+    wanted = [days[day - 1]] if day else days
+    dates = {d["date"] for d in wanted}
+    content = {
+        "status": "success",
+        "days": [{"day": days.index(d) + 1, **d} for d in wanted],
+        "events": [
+            {k: e[k] for k in ("status", "start", "end", "location", "note")}
+            for e in plan["events"] if e["start"][:10] in dates
+        ],
+    }
+    return json.dumps(content), {"plan": plan, "day": day or 1}
+
+
+@tool(response_format="content_and_artifact")
+def export_logs_pdf(trip_id: str):
+    """
+    Download a planned trip's daily logs as a PDF in the driver's browser.
+
+    Args:
+        trip_id: The trip_id returned by plan_trip or given in the on-screen trip context.
+    """
+    plan = _saved_plan(trip_id)
+    if not plan:
+        return _error(f"Trip {trip_id} not found."), None
+    return json.dumps({
+        "status": "success",
+        "message": "The PDF is downloading in the driver's browser now. There is no link to share.",
+    }), {"plan": plan}
+
 
 @tool
-def get_trip_logs(trip_id: int, day: int = None) -> str:
+def get_compliance_report(trip_id: str) -> str:
     """
-    Fetch the duty-status logs, daily hours totals, and remarks for a planned trip.
-    
-    Args:
-        trip_id: The ID of the planned trip.
-        day: Optional 1-indexed calendar day to fetch logs for (e.g. day=1 is the first day).
-    """
-    try:
-        trip = Trip.objects.get(id=int(trip_id))
-        events = trip.events.all().order_by("start_time")
-        
-        # Format events
-        serialized_events = []
-        for e in events:
-            serialized_events.append({
-                "status": e.status,
-                "start": e.start_time.isoformat(),
-                "end": e.end_time.isoformat(),
-                "location": e.location,
-                "note": e.note,
-                "lat": e.lat,
-                "lng": e.lng
-            })
-            
-        return json.dumps({
-            "status": "success",
-            "trip_id": trip_id,
-            "locations": {
-                "current": trip.current_location,
-                "pickup": trip.pickup_location,
-                "dropoff": trip.dropoff_location
-            },
-            "events": serialized_events,
-            "day_requested": day
-        })
-    except Trip.DoesNotExist:
-        return json.dumps({"status": "error", "message": f"Trip with ID {trip_id} not found."})
-    except Exception as e:
-        return json.dumps({"status": "error", "message": str(e)})
+    Get the Hours of Service (HOS) compliance audit (11-hour, 14-hour, 30-min break, 70-hour rules) for a trip.
 
-@tool
-def export_logs_pdf(trip_id: int) -> str:
-    """
-    Export the ELD daily logs for a planned trip to a PDF and return a signed, short-TTL download link.
-    
     Args:
-        trip_id: The ID of the planned trip.
+        trip_id: The trip_id returned by plan_trip or given in the on-screen trip context.
     """
-    if not supabase:
-        return json.dumps({"status": "error", "message": "Supabase storage is not configured."})
-        
-    try:
-        trip_id_int = int(trip_id)
-        filepath = f"trip_{trip_id_int}_logs.pdf"
-        
-        # Check if the PDF exists or generate a signed URL
-        # We try to create a signed URL with 15 minutes (900 seconds) expiration
-        response = supabase.storage.from_("log-pdfs").create_signed_url(filepath, 900)
-        
-        if "signedURL" in response:
-            return json.dumps({
-                "status": "success",
-                "message": "Logs PDF exported successfully.",
-                "download_url": response["signedURL"]
-            })
-        else:
-            # If the file hasn't been uploaded yet, let the front-end know it should trigger client-side upload
-            return json.dumps({
-                "status": "pending_upload",
-                "message": "PDF is not uploaded yet. Generating signed URL placeholder.",
-                "trip_id": trip_id_int,
-                "filepath": filepath
-            })
-    except Exception as e:
-        # Fallback: if it fails, return error or construct expected URL format
-        return json.dumps({"status": "error", "message": str(e)})
+    plan = _saved_plan(trip_id)
+    if not plan:
+        return _error(f"Trip {trip_id} not found.")
+    return json.dumps({"status": "success", "compliance": plan["compliance"]})
 
-@tool
-def get_compliance_report(trip_id: int) -> str:
-    """
-    Get the Hours of Service (HOS) compliance checks (11-hour, 14-hour, 30-min break, 70-hour rules) for a trip.
-    
-    Args:
-        trip_id: The ID of the planned trip.
-    """
-    # Since compliance report is generated dynamically, we can re-plan the trip parameters to get the report
-    try:
-        trip = Trip.objects.get(id=int(trip_id))
-        plan = run_trip_planning(trip.current_location, trip.pickup_location, trip.dropoff_location, trip.cycle_used_hrs)
-        return json.dumps({
-            "status": "success",
-            "trip_id": trip_id,
-            "compliance": plan["compliance"]
-        })
-    except Trip.DoesNotExist:
-        return json.dumps({"status": "error", "message": f"Trip with ID {trip_id} not found."})
-    except Exception as e:
-        return json.dumps({"status": "error", "message": str(e)})
 
 @tool
 def hos_quick_calc(cycle_used_hrs: float, drive_today_hrs: float = 0.0, hours_since_break: float = 0.0) -> str:
@@ -186,7 +180,7 @@ def hos_quick_calc(cycle_used_hrs: float, drive_today_hrs: float = 0.0, hours_si
     Args:
         cycle_used_hrs: Accumulated hours on the 70-hour rolling cycle (0-70).
         drive_today_hrs: Driving hours spent today so far (0-11).
-        hours_since_break: Hours of driving since the last 30-minute break (0-8).
+        hours_since_break: Hours of driving since the last 30 consecutive minutes not driving (0-8).
     """
     cycle_limit = 70.0
     drive_limit = 11.0
@@ -207,8 +201,8 @@ def hos_quick_calc(cycle_used_hrs: float, drive_today_hrs: float = 0.0, hours_si
             "hours_to_break": break_remain
         },
         "guidance": (
-            f"You have {drive_remain:.2f} driving hours left today, and must take a 30-minute break in "
-            f"{break_remain:.2f} hours. You have {cycle_remain:.2f} hours remaining on your 70-hour cycle."
+            f"You have {drive_remain:.2f} driving hours left today, and need 30 minutes off the wheel after "
+            f"{break_remain:.2f} more hours of driving. You have {cycle_remain:.2f} hours remaining on your 70-hour cycle."
         )
     })
 
@@ -229,8 +223,10 @@ def search_hos_docs(query: str) -> str:
     """
     try:
         docs = search_documents(query)
-    except Exception as e:
-        return json.dumps({"status": "error", "message": str(e), "chunks": [], "citations": []})
+    except Exception:
+        logger.exception("Guide search failed")
+        return json.dumps({"status": "error", "message": "Guide search is unavailable right now.",
+                           "chunks": [], "citations": []})
 
     if not docs:
         return json.dumps({
@@ -323,5 +319,6 @@ def web_search(query: str) -> str:
             return json.dumps({"status": "empty", "message": "No useful web results found.", "citations": []})
 
         return json.dumps({"status": "success", "answer": text, "citations": citations})
-    except Exception as e:
-        return json.dumps({"status": "error", "message": str(e), "citations": []})
+    except Exception:
+        logger.exception("Web search failed")
+        return json.dumps({"status": "error", "message": "Web search is unavailable right now.", "citations": []})

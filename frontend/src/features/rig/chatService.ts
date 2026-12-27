@@ -1,9 +1,11 @@
-const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? "" : "http://127.0.0.1:8000");
+import { API_URL, type TripPlan } from "@/lib/api";
 
 export interface ChatMessageRequest {
   message: string;
   thread_id: string;
   confirm?: boolean;
+  /** The trip on screen, so "my trip" means something to Rig. */
+  trip_id?: string;
 }
 
 export type Citation = {
@@ -14,15 +16,16 @@ export type Citation = {
 };
 
 export type UIEvent =
-  | { type: "RENDER_TRIP"; payload: any }
-  | { type: "SHOW_LOG_SHEET"; payload: any }
-  | { type: "OFFER_DOWNLOAD"; payload: any };
+  | { type: "RENDER_TRIP"; payload: { plan: TripPlan } }
+  | { type: "SHOW_LOG_SHEET"; payload: { plan: TripPlan; day: number } }
+  | { type: "DOWNLOAD_LOGS"; payload: { plan: TripPlan } };
 
 export type TripParams = {
   current_location: string;
   pickup_location: string;
   dropoff_location: string;
   cycle_used_hrs: number;
+  start_time?: string | null;
 };
 
 export interface ChatResponse {
@@ -44,7 +47,7 @@ export async function sendChat(request: ChatMessageRequest): Promise<ChatRespons
   });
 
   if (!response.ok) {
-    let errorMsg = `HTTP Error ${response.status}`;
+    let errorMsg = `Rig didn't answer (${response.status}). Try again in a moment.`;
     try {
       const errJson = await response.json();
       if (errJson?.error) errorMsg = errJson.error;
