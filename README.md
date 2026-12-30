@@ -10,9 +10,13 @@
 [![Gemini](https://img.shields.io/badge/AI-Gemini_2.5_Flash-orange?style=flat-square&logo=google)](https://ai.google.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-blue?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 
-An **AI-Powered HOS Trip Planner & ELD Log Generator**
+[![CI](https://github.com/Xoxomayieh/hannah-project/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Xoxomayieh/hannah-project/actions/workflows/ci.yml)
 
-[Overview](#overview) • [Features](#features) • [Architecture](#architecture) • [Getting Started](#getting-started)
+An **AI-Powered HOS Trip Planner & ELD Log Generator** for U.S. truck drivers
+
+### [Try the live app →](https://hannah-project-seven.vercel.app/)
+
+[Overview](#overview) • [Screenshots](#screenshots) • [Features](#features) • [Architecture](#architecture) • [Getting Started](#getting-started)
 
 </div>
 
@@ -27,7 +31,19 @@ With HAULR, a driver (or dispatcher) simply inputs their current location, picku
 4. **A compliance check** showing how close the trip comes to each limit.
 5. An **AI Copilot ("Rig")** that guides the user, answers compliance questions via RAG, and can even operate the app itself via text commands.
 
-The application strictly adheres to the Spotter.ai "Night Haul" visual identity: pure black canvas, crisp typography, and cinematic green telemetry accents, delivering a premium, purpose-built aesthetic.
+The look is called "Night Haul": a black canvas, clear type, and green accents, like a dashboard at night.
+
+## Screenshots
+
+**A planned trip, with every stop on the map and the timeline**
+
+![A Los Angeles to Phoenix to Dallas trip in HAULR, with a day-by-day duty timeline, a list of stops and a route map](docs/screenshots/trip.jpg)
+
+| Daily log sheet, ready to download as a PDF | Home screen |
+|---|---|
+| ![A driver's daily log sheet drawn by HAULR, with the 24-hour duty grid filled in](docs/screenshots/logs.jpg) | ![HAULR home screen with the headline The open road, planned to the minute](docs/screenshots/hero.jpg) |
+
+The trip shown is example data.
 
 ## Features
 
@@ -64,8 +80,8 @@ The system utilizes a modern, serverless architecture carefully selected for per
 1. **Clone the repository**
 
    ```bash
-   git clone https://github.com/your-username/haulr.git
-   cd haulr
+   git clone https://github.com/Xoxomayieh/hannah-project.git
+   cd hannah-project
    ```
 
 2. **Set up the Backend**
@@ -124,5 +140,7 @@ cd frontend && npm test && npm run test:e2e && npm run build   # e2e needs Chrom
 Property-carrying driver, 70 hours/8 days, no adverse conditions, fuel at least every 1,000 miles, one hour each for pickup and dropoff, and a 30-minute pre-trip inspection each shift. The driver starts rested, and prior cycle hours don't roll off mid-trip. If under two hours of driving are left on the cycle, the plan takes the 34-hour restart before moving. Rests are lengthened when clocks go forward; when they go back, the 24-hour log can't show the repeated hour, so the app shows a warning instead. Routing uses general road data, not truck restrictions. HAULR is a planning aid, not a certified ELD.
 
 ## Credits
+
+Designed and built by [Hannah Mariel Tamayo](https://hmtamayo.vercel.app/).
 
 Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Town names from [GeoNames](https://www.geonames.org), CC BY 4.0.
