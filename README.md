@@ -10,7 +10,7 @@
 [![Gemini](https://img.shields.io/badge/AI-Gemini_2.5_Flash-orange?style=flat-square&logo=google)](https://ai.google.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-blue?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 
-[![CI](https://github.com/Xoxomayieh/hannah-project/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Xoxomayieh/hannah-project/actions/workflows/ci.yml)
+[![CI](https://github.com/Xoxomayieh/haulr/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Xoxomayieh/haulr/actions/workflows/ci.yml)
 
 An **AI-Powered HOS Trip Planner & ELD Log Generator** for U.S. truck drivers
 
@@ -80,8 +80,8 @@ The system utilizes a modern, serverless architecture carefully selected for per
 1. **Clone the repository**
 
    ```bash
-   git clone https://github.com/Xoxomayieh/hannah-project.git
-   cd hannah-project
+   git clone https://github.com/Xoxomayieh/haulr.git
+   cd haulr
    ```
 
 2. **Set up the Backend**
